@@ -282,3 +282,18 @@ test("ghPreFlight: null when gh auth status passes, the two messages (per comman
 	);
 	assert.equal(ghAuthMessage("shiftwork github labels"), "shiftwork github labels: needs an authenticated gh: run gh auth login");
 });
+
+test("issueBodyEditor asks GraphQL for the description's last editor, and names the author when nobody edited it", async () => {
+	const answers = ['{"data":{"repository":{"issue":{"author":{"login":"mallory"},"editor":{"login":"octocat"}}}}}', '{"data":{"repository":{"issue":{"author":{"login":"mallory"},"editor":null}}}}'];
+	const { exec, calls } = stubExec(() => answers.shift());
+	const gh = createGitHub({ root: "/repo", repo: "owner/123", exec });
+
+	assert.equal(await gh.issueBodyEditor(8), "octocat");
+	assert.equal(await gh.issueBodyEditor(8), "mallory");
+
+	const [bin, api, graphql, f1, query, f2, owner, f3, name, f4, number] = calls[0];
+	assert.deepEqual([bin, api, graphql], ["gh", "api", "graphql"]);
+	assert.match(query, /^query=query\(\$owner:String!,\$name:String!,\$number:Int!\)\{repository\(owner:\$owner,name:\$name\)\{issue\(number:\$number\)\{author\{login\} editor\{login\}\}\}\}$/);
+	// Raw strings for owner and name (a repo called `123` must not turn into a number); a typed number.
+	assert.deepEqual([f1, f2, owner, f3, name, f4, number], ["-f", "-f", "owner=owner", "-f", "name=123", "-F", "number=8"]);
+});

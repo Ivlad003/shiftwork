@@ -112,6 +112,8 @@
       "maxWallMin": 8
     }
   },
+  "focus": { "enabled": true, "call": true, "tier": "standard" },
+  "advisor": { "enabled": true },
   "models": {
     "grok:grok-4.6": { "contextWindow": 500000 },
     "grok:grok-4.7": { "contextWindow": 500000 }

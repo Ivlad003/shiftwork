@@ -40,14 +40,18 @@ export function openCooldowns(root) {
 		},
 
 		/**
-		 * Add or refresh a cooldown and write the state file atomically.
+		 * Add a cooldown, or push a running one further out, and write the state file atomically.
+		 * A cooldown never gets shorter here: only `remove` (a probe that got an answer) ends one early.
 		 * `exact` marks an end time the provider gave us; guessed ones may be probed early.
 		 */
 		async add(provider, until, kind = "limit", { at = new Date(), exact = false } = {}) {
-			await update((cooldowns) => [
-				...cooldowns.filter((c) => c.provider !== provider),
-				{ provider, until: iso(until), kind, at: iso(at), exact },
-			]);
+			await update((cooldowns) => {
+				// The later end wins: a parallel shift's 5-minute server error must not cut short
+				// the 5-hour usage limit another shift has just recorded for the same provider.
+				const held = cooldowns.find((c) => c.provider === provider);
+				if (held && new Date(held.until).getTime() >= new Date(until).getTime()) return cooldowns;
+				return [...cooldowns.filter((c) => c.provider !== provider), { provider, until: iso(until), kind, at: iso(at), exact }];
+			});
 		},
 
 		/** End a cooldown early (a probe found the provider answering again). */

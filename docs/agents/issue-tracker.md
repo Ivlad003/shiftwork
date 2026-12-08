@@ -35,13 +35,17 @@ Shiftwork executes these tickets itself (see `CONTEXT.md` and ADR-0001). A ticke
 
 - `**Type:**` routing key, for example `code`, `git`, `docs`, `test`, `refactor`. If omitted, the runner classifies the ticket.
 - `**Model:**` `provider/model-id`. Overrides routing.
-- `**Skills:**` skill-group adjustments, for example `+design -git`.
+- `**Skills:**` skill-group adjustments, `+group` / `-group` tokens separated by spaces, for example `+design -git`; only groups `shiftwork skills` lists. One `+group` limits a pi shift to its tier's groups plus that group.
 - `**Budget:**` ticket budget overrides, for example `$2 · 50 turns`.
 - `**Dual:**` `yes` or `no`. Turns dual shifts (two models, then a merge; ADR-0007) on or off for this ticket, overriding `dual.enabled`.
 - `**Verify:**` backtick-quoted commands separated by `·`. They form the verify gate (ADR-0003).
 - `**Frozen:**` backtick-quoted globs separated by `·` (or `,`). Frozen paths: a branch that changed one does not resolve, even with the gate passing. Added to the config's `frozen` list.
+- `**Focus:**` `on`, `off` or `shadow`, any case, read only in this bold form (a `focus:` line without the `**` is text). This ticket's own focus arm (ADR-0008): `off` leaves it out of focus, `on` gives it focus over the config's `shadow` and `sample`, `shadow` writes its focus file without putting it in the prompt. It never turns on focus that the config's `focus` block leaves off, and `shiftwork tickets check` reports any other value. The runner owns the focus file `.scratch/<feature-slug>/focus/<NN>.md`: it writes its own focus back on the next claim, so an edit there does not last.
+- `**Advisor:**` `on`, `off` or `shadow`, any case, read only in this bold form (an `advisor:` line without the `**` is text). This ticket's own advisor arm (ADR-0008): `off` makes no advisor call for it, `on` makes them over the config's `shadow` and `sample`, `shadow` makes them without showing the notes to the next shift. It never turns on an advisor that the config's `advisor` block leaves off, and `shiftwork tickets check` reports any other value.
 
-Besides the triage roles, the runner writes two statuses: `claimed` (the runner holds the ticket) and `resolved` (the verify gate passed). It appends shift reports and handoff notes under `## Comments`.
+A field's value sits on the field's own line (an empty `**Verify:**` is no gate, never the line under it), and field lines count only above `## Comments`: a `Verify:`, `Model:` or `Status:` line inside a comment — a shift report, a reply imported from a GitHub issue — is text, not a field.
+
+Besides the triage roles, the runner writes two statuses: `claimed` (the runner holds the ticket) and `resolved` (the verify gate passed). It appends shift reports and handoff notes under `## Comments`. The `### Shift`, `### Advice` and `### Focus` headings there are the runner's: shift reports, the advisor's notes for the next shift (`### Advice — <backend> <model> (<thinking>) after shift N (<trigger>)`, or without a model when no call was made), and the focus call's record before a claim's first shift (`### Focus — <backend> <model> (<thinking>) before shift N`, or `### Focus — before shift N` when no call was made; the approach itself is in the focus file). Nobody else writes one.
 
 **Write every ticket with a `**Verify:**` line.** A ticket without one can't be resolved automatically.
 

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -15,12 +15,15 @@ import {
 	globToRegExp,
 	itemCommand,
 	itemVars,
+	jobCounts,
 	jobsCommand,
+	loadJobs,
 	nextCron,
 	nextDue,
 	orderJobs,
 	parseCron,
 	readState,
+	refreshFailureTickets,
 	runJobs,
 	shellQuote,
 	validateJobs,
@@ -41,6 +44,16 @@ async function repo(files = {}, jobs) {
 		await writeFile(join(root, ".shiftwork", "jobs.json"), JSON.stringify({ jobs }));
 	}
 	return root;
+}
+
+/** Run a ticket's Verify command the way the runner's gate does: `sh -c` in `cwd`, with `shiftwork` on PATH. */
+async function gate(command, cwd) {
+	const dir = await mkdtemp(join(tmpdir(), "sw-jobs-bin-"));
+	await writeFile(join(dir, "shiftwork"), `#!/bin/sh\nexec "${process.execPath}" "${bin}" "$@"\n`, { mode: 0o755 });
+	return promisify(execFile)("sh", ["-c", command], { cwd, env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` } }).then(
+		({ stdout }) => ({ code: 0, stdout, stderr: "" }),
+		(error) => ({ code: error.code ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+	);
 }
 
 // ---------- validation ----------
@@ -242,6 +255,31 @@ test("a re-run retries a failed item that has attempts left, and skips done ones
 	assert.equal((await readState(root)).jobs.j.items["in/b.txt"].attempts, 2);
 });
 
+test("an item whose run was cut short runs again, and is not reported as failed", async () => {
+	const root = await repo({ "in/a.txt": "", "in/b.txt": "" }, [{ name: "j", run: "echo {stem} >> ran", inputs: "in/*.txt", retries: 1, ticket: true }]);
+	// What a killed runner leaves: the attempt counted, its result never written (b was on its last attempt).
+	const items = {
+		"in/a.txt": { status: "running", attempts: 1, startedAt: "2026-01-01T00:00:00.000Z", log: "logs/jobs/j/a.log" },
+		"in/b.txt": { status: "running", attempts: 2, startedAt: "2026-01-01T00:00:00.000Z", log: "logs/jobs/j/b.log" },
+	};
+	await writeFile(join(root, ".shiftwork/jobs-state.json"), JSON.stringify({ jobs: { j: { items } } }));
+	const lines = [];
+	const { code } = await runJobs(root, { log: (l) => lines.push(l) });
+	assert.equal(code, 0, lines.join("\n"));
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\nb\n");
+	assert.doesNotMatch(lines.join("\n"), /failed/);
+	const state = await readState(root);
+	// The cut-short attempt is redone, not counted twice.
+	assert.deepEqual(
+		["in/a.txt", "in/b.txt"].map((key) => [state.jobs.j.items[key].status, state.jobs.j.items[key].attempts]),
+		[
+			["done", 1],
+			["done", 2],
+		],
+	);
+	assert.equal((await loadTickets(root)).length, 0);
+});
+
 test("a job after a failed job is skipped", async () => {
 	const root = await repo({}, [
 		{ name: "first", run: "exit 3" },
@@ -292,12 +330,180 @@ test("ticket: true writes a ready-for-agent ticket once an item fails every atte
 	const body = await readFile(tickets[0].path, "utf8");
 	assert.match(body, /exited 7/);
 	assert.match(body, /boom-from-script/);
-	assert.match(body, /\*\*Verify:\*\* `shiftwork jobs run translate --retry-failed`/);
+	assert.match(body, /\*\*Verify:\*\* `shiftwork jobs run translate --item=videos\/clip\.mp4`/);
 	assert.match(body, /- \[ \]/);
 	assert.match(await readFile(join(root, ".scratch/jobs-translate/spec.md"), "utf8"), /shiftwork:tickets:start/);
 	// Not again on the next run.
 	await runJobs(root, { log: quiet, retryFailed: true });
 	assert.equal((await loadTickets(root)).filter((t) => t.feature === "jobs-translate").length, 1);
+});
+
+test("a failing item keeps one open ticket: not one per run, nor per --force", async () => {
+	const root = await repo({ "in/a.txt": "" }, [
+		{ name: "nightly", run: "exit 1", ticket: true },
+		{ name: "batch", run: "exit 1", inputs: "in/*.txt", ticket: true },
+	]);
+	const statuses = async (feature) => (await loadTickets(root)).filter((t) => t.feature === feature).map((t) => t.status);
+	// A job without inputs starts afresh on every run: its ticket stays on record all the same.
+	await runJobs(root, { log: quiet });
+	await runJobs(root, { log: quiet });
+	await runJobs(root, { log: quiet, force: true });
+	assert.deepEqual(await statuses("jobs-nightly"), ["ready-for-agent"]);
+	assert.deepEqual(await statuses("jobs-batch"), ["ready-for-agent"]);
+	assert.match((await readState(root)).jobs.nightly.items._.ticket, /jobs-nightly\/issues\/01-/);
+	// Once that ticket is resolved, a failure is news again: one new ticket, then no more.
+	const [first] = (await loadTickets(root)).filter((t) => t.feature === "jobs-nightly");
+	await writeFile(first.path, (await readFile(first.path, "utf8")).replace("**Status:** ready-for-agent", "**Status:** resolved"));
+	await runJobs(root, { log: quiet, names: ["nightly"] });
+	await runJobs(root, { log: quiet, names: ["nightly"] });
+	assert.deepEqual(await statuses("jobs-nightly"), ["resolved", "ready-for-agent"]);
+});
+
+test("an item out of attempts runs again once its failure ticket is resolved, without --retry-failed", async () => {
+	const root = await repo({ "in/a.txt": "", "convert.sh": "exit 7\n" }, [
+		{ name: "batch", run: "sh convert.sh {input} {output}", inputs: "in/*.txt", output: "out/{stem}.out", ticket: true },
+	]);
+	assert.equal((await runJobs(root, { log: quiet })).code, 2);
+	// Out of attempts, its ticket still open: a plain run leaves it alone.
+	const idle = await runJobs(root, { log: quiet });
+	assert.equal(idle.summary[0].skipped, 1);
+
+	// The ticket is worked: the script is fixed and the ticket resolved.
+	await writeFile(join(root, "convert.sh"), 'mkdir -p out && echo done > "$2"\n');
+	const [ticket] = (await loadTickets(root)).filter((t) => t.feature === "jobs-batch");
+	await writeFile(ticket.path, (await readFile(ticket.path, "utf8")).replace("**Status:** ready-for-agent", "**Status:** resolved"));
+
+	const again = await runJobs(root, { log: quiet });
+	assert.equal(again.code, 0);
+	assert.equal(again.summary[0].skipped, 0);
+	assert.equal((await readState(root)).jobs.batch.items["in/a.txt"].status, "done");
+});
+
+test("an item that failed, or was cut short, is not done because it left an output file behind", async () => {
+	const jobs = [{ name: "convert", run: "sh convert.sh {input} {output}", inputs: "in/*.txt", output: "out/{stem}.out" }];
+	// The script writes half its output, then fails.
+	const root = await repo({ "in/a.txt": "", "in/b.txt": "", "convert.sh": 'mkdir -p out && echo half > "$2"\ncase "$1" in *b.txt) exit 3 ;; esac\n' }, jobs);
+	assert.equal((await runJobs(root, { log: quiet })).code, 2);
+	assert.equal(await readFile(join(root, "out", "b.out"), "utf8"), "half\n");
+
+	// Out of attempts: still failed on the next plain run, not "done" by its leftover file.
+	const again = await runJobs(root, { log: quiet });
+	assert.equal(again.code, 2);
+	assert.deepEqual({ done: again.summary[0].done, failed: again.summary[0].failed }, { done: 1, failed: 1 });
+	assert.equal((await jobCounts(root, (await loadJobs(root))[0], await readState(root))).failed, 1);
+
+	// A run killed mid-item left a "running" record and half a file: the item runs again.
+	await writeFile(join(root, "convert.sh"), 'mkdir -p out && echo whole > "$2"\n');
+	const state = await readState(root);
+	state.jobs.convert.items["in/b.txt"] = { status: "running", attempts: 1, log: "logs/jobs/convert/b.log" };
+	await writeFile(join(root, ".shiftwork", "jobs-state.json"), JSON.stringify(state));
+	assert.equal((await runJobs(root, { log: quiet })).code, 0);
+	assert.equal(await readFile(join(root, "out", "b.out"), "utf8"), "whole\n");
+
+	// An output with no record of a run behind it still counts as done.
+	const fresh = await repo({ "in/a.txt": "", "out/a.out": "by hand\n", "convert.sh": "exit 9\n" }, jobs);
+	assert.equal((await runJobs(fresh, { log: quiet })).code, 0);
+});
+
+test("failure tickets an earlier version wrote get the gate that re-runs their item", async () => {
+	const jobs = [
+		{ name: "translate", run: "exit 1", inputs: "videos/*.mp4", ticket: true },
+		{ name: "nightly", run: "exit 1", ticket: true },
+	];
+	const root = await repo({ "videos/a.mp4": "", "videos/b.mp4": "", "videos/c.mp4": "", "videos/my clip.mp4": "" }, jobs);
+	await runJobs(root, { log: quiet });
+	const paths = Object.fromEntries((await loadTickets(root)).map((t) => [t.title, t.path]));
+	// As 0.3.0 wrote them: every failure ticket's gate was `--retry-failed`.
+	const oldGate = "shiftwork jobs run translate --retry-failed";
+	const asBefore = async (title, edit = (text) => text) => {
+		const text = await readFile(paths[title], "utf8");
+		await writeFile(paths[title], edit(text.replaceAll(/shiftwork jobs run translate --item=(?:'[^']*'|\S+?)(?=`)/g, oldGate)));
+	};
+	const report = "\n## Comments\n\n### Shift 1 — pi glm-5.3 (medium)\n- Verify: failed at `shiftwork jobs run translate --retry-failed` (exit 2)\n- Outcome: new attempt\n";
+	await asBefore("Fix job translate: videos/my clip.mp4 fails", (text) => text + report);
+	await asBefore("Fix job translate: videos/a.mp4 fails", (text) => text.replace("**Status:** ready-for-agent", "**Status:** claimed"));
+	await asBefore("Fix job translate: videos/b.mp4 fails", (text) => text.replace("**Status:** ready-for-agent", "**Status:** resolved"));
+	// Someone gave this one a gate of their own: it is theirs.
+	await asBefore("Fix job translate: videos/c.mp4 fails", (text) => text.replace(`**Verify:** \`${oldGate}\``, "**Verify:** `npm test`"));
+	const before = Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([title, path]) => [title, await readFile(path, "utf8")])));
+
+	const lines = [];
+	await runJobs(root, { log: (line) => lines.push(line), names: ["nightly"] });
+
+	const clip = await readFile(paths["Fix job translate: videos/my clip.mp4 fails"], "utf8");
+	assert.match(clip, /^\*\*Verify:\*\* `shiftwork jobs run translate --item='videos\/my clip\.mp4'`$/m);
+	assert.match(clip, /^- \[ \] `shiftwork jobs run translate --item='videos\/my clip\.mp4'` exits 0/m);
+	assert.ok(clip.endsWith(report), "the shift reports under ## Comments stay as written");
+	assert.equal(lines.filter((line) => /Verify now re-runs its item/.test(line)).length, 1);
+	for (const title of ["Fix job translate: videos/a.mp4 fails", "Fix job translate: videos/b.mp4 fails", "Fix job translate: videos/c.mp4 fails", "Fix job nightly: nightly fails"]) {
+		assert.equal(await readFile(paths[title], "utf8"), before[title], title);
+	}
+	// Once is enough.
+	assert.deepEqual(await refreshFailureTickets(root), []);
+});
+
+test("shiftwork run updates an earlier failure ticket before any shift can take it", async () => {
+	const root = await repo({ "videos/a.mp4": "" }, [{ name: "translate", run: "exit 1", inputs: "videos/*.mp4", ticket: true }]);
+	await runJobs(root, { log: quiet });
+	const [ticket] = await loadTickets(root);
+	// As an earlier version wrote it, and parked so the run below has nothing to work.
+	const old = (await readFile(ticket.path, "utf8")).replaceAll("--item=videos/a.mp4", "--retry-failed").replace("**Status:** ready-for-agent", "**Status:** needs-triage");
+	await writeFile(ticket.path, old);
+	await writeFile(join(root, ".shiftwork", "shiftwork.json"), JSON.stringify({ model: "prov/model-a" }));
+
+	// The tickets are updated before the backends are set up, so the run's own end does not
+	// matter here: nothing to do with pi installed, an error without it.
+	const agentDir = await mkdtemp(join(tmpdir(), "sw-agent-"));
+	const { stdout } = await promisify(execFile)(process.execPath, [bin, "run", "--dir", root, "--no-worktree"], { env: { ...process.env, PI_CODING_AGENT_DIR: agentDir } }).catch((error) => error);
+
+	assert.match(stdout, /jobs-translate\/issues\/01-[^\n]*: Verify now re-runs its job item \(--item\)/);
+	assert.match(await readFile(ticket.path, "utf8"), /^\*\*Verify:\*\* `shiftwork jobs run translate --item=videos\/a\.mp4`$/m);
+});
+
+test("a failure ticket keeps $-patterns of the command as written", async () => {
+	const run = "echo '$&' '$1' '$$' \"$'\" > /dev/null; exit 1";
+	const root = await repo({}, [{ name: "money", run, ticket: true }]);
+	await runJobs(root, { log: quiet });
+	const body = await readFile((await loadTickets(root))[0].path, "utf8");
+	assert.ok(body.includes(`- Command: \`${run}\``), body);
+	assert.doesNotMatch(body, /It works/);
+	assert.equal(body.match(/^\*\*Status:\*\*/gm).length, 1);
+});
+
+test("a failure ticket's Verify re-runs its item where there is no jobs state, and fails when the item is not there", async () => {
+	const jobs = [{ name: "translate", run: "sh convert.sh {input}", inputs: "videos/*.mp4", ticket: true }];
+	const broken = 'echo "$1" >> ran\ncase "$1" in *clip*) exit 7 ;; esac\n';
+	const fixed = 'echo "$1" >> ran\n';
+	const ran = async (dir) => (await readFile(join(dir, "ran"), "utf8")).trim().split("\n");
+	const root = await repo({ "videos/a.mp4": "", "videos/my clip.mp4": "", "convert.sh": broken }, jobs);
+	assert.equal((await runJobs(root, { log: quiet })).code, 2);
+	const [ticket] = (await loadTickets(root)).filter((t) => t.feature === "jobs-translate");
+
+	// The gate runs in the ticket's git worktree: committed files only, so no jobs state, and no
+	// input that is not in git. Nothing to re-run is a failed gate, not a passed one.
+	const bare = await repo({ "convert.sh": fixed }, jobs);
+	const missing = await gate(ticket.verify[0], bare);
+	assert.equal(missing.code, 1, missing.stdout + missing.stderr);
+	assert.match(missing.stderr, /no item "videos\/my clip\.mp4"/);
+	assert.deepEqual(ticket.verify, ["shiftwork jobs run translate --item='videos/my clip.mp4'"]);
+
+	// With the input there, it re-runs that item and no other, and passes only once the item does.
+	const worktree = await repo({ "videos/a.mp4": "", "videos/my clip.mp4": "", "convert.sh": broken }, jobs);
+	assert.equal((await gate(ticket.verify[0], worktree)).code, 2);
+	await writeFile(join(worktree, "convert.sh"), fixed);
+	assert.equal((await gate(ticket.verify[0], worktree)).code, 0);
+	assert.deepEqual(await ran(worktree), ["videos/my clip.mp4", "videos/my clip.mp4"]);
+
+	// In the main checkout (no worktrees) it re-runs the item whatever the state says, and leaves the rest alone.
+	await writeFile(join(root, "convert.sh"), fixed);
+	assert.equal((await gate(ticket.verify[0], root)).code, 0);
+	assert.equal((await gate(ticket.verify[0], root)).code, 0);
+	assert.deepEqual(await ran(root), ["videos/a.mp4", "videos/my clip.mp4", "videos/my clip.mp4", "videos/my clip.mp4"]);
+	const { items } = (await readState(root)).jobs.translate;
+	assert.deepEqual([items["videos/a.mp4"].status, items["videos/my clip.mp4"].status], ["done", "done"]);
+	assert.equal(items["videos/my clip.mp4"].ticket, ".scratch/jobs-translate/issues/01-fix-job-translate-videos-my-clip-mp4-fails.md");
+	assert.equal((await loadTickets(root)).filter((t) => t.feature === "jobs-translate").length, 1);
+	await assert.rejects(runJobs(root, { item: "videos/a.mp4", log: quiet }), /--item needs exactly one job name/);
 });
 
 test("watchJobs runs due scheduled jobs and sleeps until the next", async () => {
@@ -327,6 +533,35 @@ test("watchJobs runs due scheduled jobs and sleeps until the next", async () => 
 test("watchJobs stops on STOP with exit 3", async () => {
 	const root = await repo({ STOP: "" }, [{ name: "tick", run: "true", schedule: { everyMin: 1 } }]);
 	assert.equal(await watchJobs(root, { log: quiet }), 3);
+});
+
+test("watchJobs does not start a job while its after job has failed", async () => {
+	const root = await repo({}, [
+		// Fails on its first two runs.
+		{ name: "first", run: "if [ -f twice ]; then echo ok > result; exit 0; fi; if [ -f once ]; then touch twice; else touch once; fi; echo failed > result; exit 1", schedule: { everyMin: 10 } },
+		{ name: "second", run: "cat result >> second", schedule: { everyMin: 10 }, after: ["first"] },
+	]);
+	let clock = local(2026, 1, 1, 10, 0);
+	const lines = [];
+	const code = await watchJobs(root, {
+		// An item takes 5 s, so from the second pass on the two jobs come due in different rounds.
+		log: (line) => {
+			lines.push(line);
+			if (line.includes("(attempt ")) clock += 5000;
+		},
+		now: () => clock,
+		sleep: async (ms) => {
+			clock += ms;
+		},
+		pollMs: 60_000,
+		maxRounds: 7,
+	});
+	assert.equal(code, 2);
+	// 10:00 both due: first fails, second is skipped, and is not left due to start alone in the
+	// next round. 10:10 first fails, second comes due 5 s later and is skipped again. 10:20 first
+	// passes, then second runs.
+	assert.equal(await readFile(join(root, "second"), "utf8"), "ok\n", lines.join("\n"));
+	assert.equal(lines.filter((line) => line.includes("second: skipped")).length, 2, lines.join("\n"));
 });
 
 // ---------- CLI ----------

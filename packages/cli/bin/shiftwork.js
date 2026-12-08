@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { formatTicketsTable, LIMIT_NAMES, loadConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, validateConfig, VERSION } from "shiftwork-core";
+import { formatTicketsTable, LIMIT_NAMES, loadConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, VERSION, workerLabel } from "shiftwork-core";
 import { ensureShiftworkOnPath } from "../src/cli-path.js";
 
 ensureShiftworkOnPath();
@@ -33,10 +33,12 @@ Usage:
                                 Read the agents' shift logs: the live runner's workers (else
                                 the latest log), or one ticket's current attempt (--all: every
                                 attempt); -f follows them as they are written (Ctrl-C stops)
-  shiftwork reflect [--since <days>] [--min <n>] [--write] [--dir <path>]
+  shiftwork reflect [--since <days>] [--min <n>] [--write] [--ab] [--dir <path>]
                                 Find shell steps agents repeated in at least n (default 3)
                                 shifts and suggest a script for each; --write saves the
-                                report to .scratch/reflections/ and files an automate-* feature
+                                report to .scratch/reflections/ and files an automate-* feature;
+                                --ab adds the outcomes of focus and the advisor per arm
+                                (on, shadow, control) and how often shifts read the pointers
   shiftwork stop [--dark-factory] [--wait [sec]] [--force] [--dir <path>]
                                 Stop the live runner: write STOP so its shifts hand off and
                                 it exits (nothing written when no runner is live);
@@ -48,13 +50,22 @@ Usage:
                                 Planning gate: exit 0 when at least n (default 1) tickets
                                 besides the excepted ones (default 01) are ready-for-agent
                                 or later, each with checkboxes and a Verify line, and every
-                                Blocked-by number exists in the feature, with no Blocked-by cycle
+                                Blocked-by number exists in the feature, with no Blocked-by cycle;
+                                with a config that loads, Skills lines name only skillGroups
+                                groups, separated by spaces
   shiftwork graph <feature> [--dir <path>]
                                 Print the feature's tickets and Blocked-by edges as a Mermaid
                                 flowchart (status in each label, cycles dashed); read-only
+  shiftwork skills [--dir <path>]
+                                Print the skill catalog: each group in skillGroups with its
+                                skills' names and SKILL.md descriptions, missing paths, and
+                                the tiers that grant or preload it; read-only
   shiftwork jobs <list|run|watch|status> [name...] [--force] [--retry-failed] [--dry-run] [--dir <path>]
                                 Deterministic scripts from .shiftwork/jobs.json, item by item,
                                 resumable; watch runs scheduled ones (see docs/guide.md "Jobs")
+  shiftwork jobs run <name> --item <input> [--dir <path>]
+                                Run that one item of the job afresh (a failure ticket's Verify);
+                                exit 1 when the job has no such item
   shiftwork github labels [--create] [--dir <path>]
                                 Check the dark-factory labels (github.labels) exist in the
                                 GitHub repo: ✔ exists / ✖ missing per label, exit 1 when any
@@ -63,8 +74,10 @@ Usage:
                                 (see docs/guide.md "Dark-factory: labels")
   shiftwork migrate [--dry-run] [--dir <path>]
                                 Move Shiftwork's files (shiftwork.json, the worker prompt, run
-                                state, cooldowns, locks) from the legacy .pi/ to .shiftwork/;
-                                pi's own files stay in .pi/; refused while a runner is live
+                                state, cooldowns, locks, jobs.json and its item state) from the
+                                legacy .pi/ to .shiftwork/; pi's own files stay in .pi/;
+                                also removes the ".agents/skills/" line an earlier version
+                                left in .git/info/exclude; refused while a runner is live
   shiftwork --version
 
 Run options:
@@ -94,6 +107,12 @@ Run options:
                         every ticket is reviewed once on the strongest configured
                         tier, on its branch before it lands — see "review" in
                         .shiftwork/shiftwork.json)
+  --no-focus             Turn focus off for this run, like "focus": false in
+                        .shiftwork/shiftwork.json: no focus file, no pointers in
+                        prompts, whatever tickets' **Focus:** lines say
+  --no-advisor           Turn the advisor off for this run, like "advisor": false in
+                        .shiftwork/shiftwork.json: no advisor calls and no ### Advice
+                        blocks, whatever tickets' **Advisor:** lines say
   --dir <path>           Repo root (default: current directory)
   -h, --help             Show this help
 
@@ -115,6 +134,11 @@ try {
 		case "graph": {
 			const { graph } = await import("../src/graph.js");
 			process.exitCode = await graph(rest);
+			break;
+		}
+		case "skills": {
+			const { skillsCommand } = await import("../src/skills-command.js");
+			process.exitCode = await skillsCommand(rest);
 			break;
 		}
 		case "init": {
@@ -162,8 +186,16 @@ try {
 		case "--version":
 			console.log(VERSION);
 			break;
-		default:
+		case "help":
+		case "-h":
+		case "--help":
 			console.log(HELP);
+			break;
+		default:
+			// A typo must not look like success to a script or a verify gate.
+			console.error(`shiftwork: unknown command "${command}"\n`);
+			console.error(HELP);
+			process.exitCode = 1;
 	}
 } catch (error) {
 	console.error(`shiftwork: ${error.message}`);
@@ -222,7 +254,7 @@ async function status(argv) {
 		for (const w of workers) {
 			const t = w.ticket ?? {};
 			console.log(
-				`  ${t.feature ?? "?"}/${t.number ?? "?"}  pid ${run.pid}  shift ${w.shift ?? "?"} · attempt ${w.attempt ?? "?"} · ${w.model ?? "?"}`,
+				`  ${t.feature ?? "?"}/${t.number ?? "?"}  pid ${run.pid}  ${workerLabel(w, "?")} · ${w.model ?? "?"}`,
 		);
 		}
 	}
@@ -245,7 +277,8 @@ async function tickets(argv) {
 	const [subcommand, ...rest] = argv;
 	if (subcommand !== "check") {
 		console.log(HELP);
-		return 0;
+		// Bare `tickets` asks for help; anything else is a typo, and a verify gate must not pass on it.
+		return subcommand === undefined ? 0 : 1;
 	}
 	const { positionals, values } = parseArgs({
 		args: rest,
@@ -267,12 +300,14 @@ async function tickets(argv) {
 	if (!Number.isInteger(min) || min < 1) throw new Error(`--min must be a positive integer, got "${values.min}"`);
 	const { checkFeatureTickets, parseExcept, resolveTrackerRoot } = await import("../src/tickets-check.js");
 	const except = parseExcept(values.except ?? ["01"]);
-	const { ok, problems, ready, asked } = await checkFeatureTickets({
-		root: await resolveTrackerRoot({ dir: values.dir }),
-		feature,
-		min,
-		except,
-	});
+	const root = await resolveTrackerRoot({ dir: values.dir });
+	// Skills lines are checked against the config's groups; a config that does not load
+	// (none at all, or invalid) skips that check rather than failing the gate.
+	const skillGroups = await loadConfig(root, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent")).then(
+		(config) => config.skillGroups ?? {},
+		() => undefined,
+	);
+	const { ok, problems, ready, asked } = await checkFeatureTickets({ root, feature, min, except, skillGroups });
 	if (ok && asked) {
 		console.log(`${feature}: plan needs information; no implementation tickets required`);
 		return 0;
@@ -362,13 +397,33 @@ function reviewStartLine(config, noReview) {
 	return "shiftwork: review off (config)";
 }
 
-/** `--no-budget` lifts every limit; `--no-limit tokens,time` (repeatable) adds to the config's `unlimited`. */
-function unlimitedFrom(values, configured) {
-	if (values["no-budget"]) return true;
-	const named = (values["no-limit"] ?? []).flatMap((list) => list.split(",")).map((s) => s.trim()).filter(Boolean);
-	if (!named.length) return configured;
-	if (configured === true) return true;
-	return [...(Array.isArray(configured) ? configured : []), ...named];
+/**
+ * The advisor line printed at start, next to the review line (design §4.10): its tier, the advice
+ * points that call it and its per-ticket limit, or why it is off. Nothing when the config leaves
+ * the advisor off (no block, or `enabled: false`) and no flag turned it off.
+ *
+ * @param {Record<string, any>} config the run's config (`runConfig`)
+ * @param {{ noAdvisor?: boolean, worktrees: boolean }} run `--no-advisor`, and whether tickets run
+ *   in worktrees (`worktreesOn`: not under `--no-worktree` or `worktree.enabled: false`, and a git
+ *   repo unless `enabled: true`): the advisor's undo needs a ticket's worktree and branch
+ * @returns {string | undefined}
+ */
+function advisorStartLine(config, { noAdvisor, worktrees }) {
+	const advisor = config.advisor;
+	if (noAdvisor) return "shiftwork: advisor off (--no-advisor)";
+	if (advisor?.enabled) {
+		if (!worktrees) return "shiftwork: advisor off: needs worktrees";
+		if (!advisor.on?.length) return "shiftwork: advisor off: advisor.on names no advice point";
+		const scope = [
+			...(advisor.features?.length ? [`features ${advisor.features.join(", ")}`] : []),
+			...(advisor.types?.length ? [`types ${advisor.types.join(", ")}`] : []),
+		];
+		// Shadow calls keep their notes out of prompts; outside the sample, advice points are the control arm.
+		const arms = [...(advisor.shadow ? ["shadow"] : []), ...(advisor.sample < 1 ? [`sample ${advisor.sample}`] : [])];
+		return [`shiftwork: advisor · ${advisor.tier} tier after ${advisor.on.join(", ")}`, ...(scope.length ? [`for ${scope.join(" and ")}`] : []), `at most ${advisor.maxCalls} per ticket`, ...arms].join(" · ");
+	}
+	if (advisor?.reason) return `shiftwork: advisor off: ${advisor.reason}`;
+	return undefined;
 }
 
 async function run(argv) {
@@ -388,6 +443,8 @@ async function run(argv) {
 			"no-budget": { type: "boolean" },
 			"no-limit": { type: "string", multiple: true },
 			"no-review": { type: "boolean" },
+			"no-focus": { type: "boolean" },
+			"no-advisor": { type: "boolean" },
 			dir: { type: "string" },
 			help: { type: "boolean", short: "h" },
 		},
@@ -409,17 +466,8 @@ async function run(argv) {
 	}
 	const root = values.dir ?? process.cwd();
 	const loaded = await loadConfig(root, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
-	const config = validateConfig({
-		...loaded,
-		model: values.model ?? loaded.model,
-		thinking: values.thinking ?? loaded.thinking,
-		maxAttempts: values["max-attempts"] ? Number(values["max-attempts"]) : loaded.maxAttempts,
-		parallel: values.parallel !== undefined ? Number(values.parallel) : loaded.parallel,
-		unlimited: unlimitedFrom(values, loaded.unlimited),
-		// `--no-review` turns reviews off for this one run, like `review: false` in the config.
-		review: values["no-review"] ? false : loaded.review,
-		workerPrompt: readOptional(shiftworkPath(root, "shiftwork-worker.md")),
-	});
+	const { runConfig, startRun } = await import("../src/run-config.js");
+	const config = runConfig(loaded, values, { root });
 	if ((config.parallel ?? 1) > 1 && values["no-worktree"]) {
 		throw new Error("--no-worktree cannot be combined with parallel > 1: every parallel ticket needs its own worktree");
 	}
@@ -429,12 +477,29 @@ async function run(argv) {
 		console.error(`shiftwork: no budget for ${lifted}: shifts run until the agent stops${config.unlimited.includes("maxCostUsd") ? ", whatever it costs" : ""}`);
 	}
 	console.log(reviewStartLine(config, values["no-review"]));
+	// Whether tickets run in worktrees, by createWorkspace's rule: the advisor's undo needs one (its
+	// line and its dry-run column). Unset outside a git repo, the run has no workspace.
+	const { worktreesOn } = await import("../src/git.js");
+	const worktrees = await worktreesOn(root, config, values["no-worktree"]);
+	const advisorLine = advisorStartLine(config, { noAdvisor: values["no-advisor"], worktrees });
+	if (advisorLine) console.log(advisorLine);
 
 	if (values["dry-run"]) {
 		const { collectDryRunLines } = await import("../src/dry-run.js");
 		const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-		for (const line of await collectDryRunLines(root, { feature: values.feature, config, agentDir })) console.log(line);
+		for (const line of await collectDryRunLines(root, { feature: values.feature, config, agentDir, worktrees })) console.log(line);
 		return 0;
+	}
+
+	// Failure tickets an earlier version wrote for jobs carried a gate that could pass having run
+	// nothing: they get today's before a shift can take one of them.
+	if (existsSync(shiftworkPath(root, "jobs.json"))) {
+		try {
+			const { refreshFailureTickets } = await import("../src/jobs.js");
+			for (const path of await refreshFailureTickets(root)) console.log(`shiftwork: ${path}: Verify now re-runs its job item (--item)`);
+		} catch {
+			// A jobs file that does not load is `shiftwork jobs`' to report, not a reason to stop the run.
+		}
 	}
 
 	const { createBackend } = await import("../src/backend-registry.js");
@@ -452,31 +517,21 @@ async function run(argv) {
 	const signalStop = installSignalStop({ root, abortShifts: () => backend.abortAll(), killVerify: killRunningVerify });
 	let summary;
 	try {
-		if (values["dark-factory"]) {
-			const { darkFactoryRun } = await import("../src/dark-factory.js");
-			return await darkFactoryRun({
-				root,
-				tracker: await openRepoTracker(root, config),
-				backend,
-				verify: createVerify(config),
-				config,
-				workspace,
-				classifyTicket,
-				shiftLog: await shiftLogger(root),
-				once: values.once,
-			});
-		}
-		summary = await runFrontier({
+		// One config for either mode: the object runConfig built, this run's flags applied.
+		const started = await startRun(values, {
+			config,
 			root,
 			tracker: await openRepoTracker(root, config),
 			backend,
 			verify: createVerify(config),
-			config,
 			workspace,
 			classifyTicket,
 			log: await shiftLogger(root),
-			options: { once: values.once, feature: values.feature, ticket: values.ticket },
+			runFrontier,
+			darkFactoryRun: async (options) => (await import("../src/dark-factory.js")).darkFactoryRun(options),
 		});
+		if ("exitCode" in started) return started.exitCode;
+		summary = started.summary;
 	} finally {
 		signalStop.dispose();
 	}
@@ -488,27 +543,21 @@ async function run(argv) {
 	for (const t of summary.reopened ?? []) console.log(`✖ ${t.feature}/${t.number} reopened by review: ${t.reason}`);
 	for (const t of summary.needsInfo) console.log(`✖ ${t.feature}/${t.number} needs-info: ${t.reason}`);
 	if (summary.stoppedReason) console.log(`⚠ Stopped: ${summary.stoppedReason}`);
-	if (!summary.resolved.length && !summary.needsInfo.length && !summary.stoppedReason) console.log("Nothing to do: the frontier is empty.");
+	if (!summary.resolved.length && !summary.needsInfo.length && !(summary.reopened ?? []).length && !summary.stoppedReason) {
+		console.log("Nothing to do: the frontier is empty.");
+	}
 	return summary.exitCode;
 }
 
-/** A git worktree per ticket when root is a git repo, unless disabled (ticket 06). */
+/** A git worktree per ticket when root is a git repo, unless disabled (ticket 06): by the rule
+ * `worktreesOn` gives the advisor's start line and dry-run column. */
 async function createWorkspace(root, config, disabled) {
 	const settings = config.worktree ?? {};
-	if (disabled || settings.enabled === false) return undefined;
-	const { execFileSync } = await import("node:child_process");
-	try {
-		execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root, stdio: "ignore" });
-	} catch {
-		if (settings.enabled === true) throw new Error(`worktree.enabled is true but ${root} is not a git repository`);
-		return undefined;
-	}
-	const { createGitWorkspace } = await import("../src/git.js");
+	const { createGitWorkspace, isGitRepo, worktreesOn } = await import("../src/git.js");
+	if (!(await worktreesOn(root, config, disabled))) return undefined;
+	// `enabled: true` counts as worktrees without asking git; outside a git repo the run stops here.
+	if (settings.enabled === true && !(await isGitRepo(root))) throw new Error(`worktree.enabled is true but ${root} is not a git repository`);
 	return createGitWorkspace({ root, target: settings.target, setup: settings.setup, dir: settings.dir });
-}
-
-function readOptional(path) {
-	return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
 /**

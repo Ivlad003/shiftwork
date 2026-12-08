@@ -1,3 +1,9 @@
+/**
+ * An HTTP status code as its own number: not part of a longer number or identifier (`215000`,
+ * `req_4291`, a `.502Z` timestamp) and not a `file.js:429:13` line reference from a stack trace.
+ */
+const status = (code) => String.raw`(?<![\w)\]]:|[\w.])${code}(?![\w]|\.\d|:\d)`;
+
 const USAGE = pattern([
 	"GoUsageLimitError",
 	"FreeUsageLimitError",
@@ -21,23 +27,24 @@ const QUOTA = pattern([
 	"quota exceeded",
 	"exceeded your (?:current )?quota",
 	"out of credits",
-	"billing",
+	// The word, not a path or an identifier (`./billing/invoice.js`, `billing_cycle`).
+	"(?<![\\w./-])billing(?![\\w./-])",
 	"insufficient (?:account )?(?:funds|balance|credits?)",
 	"payment.?required",
-	"\\b402\\b",
+	status(402),
 ]);
 
-const RATE = pattern(["rate_limit", "rate.?limit", "too many requests", "429", "ResourceExhausted"]);
+const RATE = pattern(["rate_limit", "rate.?limit", "too many requests", status(429), "ResourceExhausted"]);
 
 const SERVER = pattern([
 	"overloaded",
 	"currently experiencing high demand",
-	"500",
-	"502",
-	"503",
-	"504",
-	"520",
-	"524",
+	status(500),
+	status(502),
+	status(503),
+	status(504),
+	status(520),
+	status(524),
 	"service.?unavailable",
 	"server.?error",
 	"internal.?error",
@@ -162,7 +169,7 @@ const AUTH = pattern([
 	"incorrect api key",
 	"authentication (?:failed|error|required)",
 	"\\bunauthori[sz]ed\\b",
-	"\\b401\\b",
+	status(401),
 	"not logged in",
 	"please (?:run \\S+ )?log ?in",
 	"invalid credentials",

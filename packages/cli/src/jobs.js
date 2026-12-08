@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { openTracker, shiftworkPath, withLock } from "shiftwork-core";
+import { CLAIMED, loadTickets, openTracker, parseTicket, RESOLVED, shiftworkPath, withLock } from "shiftwork-core";
 
 import { installSignalStop, registerChild } from "./signal-stop.js";
 
@@ -363,11 +363,17 @@ export async function jobItems(root, job) {
 	});
 }
 
-/** done / failed / exhausted (failed with no attempts left) / pending for one item. */
+/**
+ * done / failed / exhausted (failed with no attempts left) / pending for one item. What the state
+ * records of the item's last run wins over what is on disk: a run that failed, or was cut short,
+ * may have left half an output file, and that file is not a finished item. An output with no
+ * record of a run behind it (made by hand, or before the state was kept) counts as done.
+ */
 export function itemStatus(job, item, record, root) {
 	if (record?.status === "done") return "done";
-	if (job.inputs && item.output && root && existsSync(join(root, item.output))) return "done";
 	if (record?.status === "failed") return (record.attempts ?? 0) >= job.retries + 1 ? "exhausted" : "failed";
+	if (record?.status === "running") return "pending";
+	if (job.inputs && item.output && root && existsSync(join(root, item.output))) return "done";
 	return "pending";
 }
 
@@ -452,7 +458,8 @@ export async function createFailureTicket(root, job, item, { code, attempts }) {
 		await writeFile(specPath, `# Spec: job ${job.name} failures\n\n**Status:** ready-for-agent\n\nItems of the \`${job.name}\` job (\`.shiftwork/jobs.json\`) that failed every attempt. Fix the script or its inputs so \`shiftwork jobs run ${job.name}\` passes.\n`);
 	}
 	const label = item.input ?? job.name;
-	const verify = `shiftwork jobs run ${job.name} --retry-failed`;
+	// The gate runs in the ticket's worktree, where no jobs state says which item failed: it names the item.
+	const verify = item.input == null ? `shiftwork jobs run ${job.name} --retry-failed` : `shiftwork jobs run ${job.name} --item=${shellQuote(item.input)}`;
 	const created = await openTracker(root).createTicket(feature, {
 		title: `Fix job ${job.name}: ${label} fails`,
 		what: `make the \`${job.name}\` job succeed for \`${label}\` — it exited ${code} on all ${attempts} attempt(s).`,
@@ -479,22 +486,84 @@ export async function createFailureTicket(root, job, item, { code, attempts }) {
 		"```",
 		"",
 	].join("\n");
-	await writeFile(created.path, text.replace("- [ ] It works\n", details));
+	// A function, so a `$&` or `$'` in the command or the log tail stays as written.
+	await writeFile(created.path, text.replace("- [ ] It works\n", () => details));
 	return created;
+}
+
+/**
+ * Give the failure tickets an earlier version wrote today's gate. For a job with `inputs` they
+ * carry `shiftwork jobs run <name> --retry-failed`, which in the ticket's worktree — no jobs
+ * state, and no input that is not in git — could pass having run nothing. Each such ticket still
+ * to be worked gets `--item=<input>` instead (the input is read from its title), on its Verify
+ * line and in its checkbox; its `## Comments` stay as written. A ticket in work (`claimed`) or
+ * resolved is left alone, and so is one whose title or gate someone has changed.
+ * Returns the repo-relative paths of the tickets changed.
+ */
+export async function refreshFailureTickets(root, jobs) {
+	jobs ??= await loadJobs(root);
+	const tickets = await loadTickets(root);
+	const changed = [];
+	for (const job of jobs.filter((j) => j.inputs)) {
+		const old = `shiftwork jobs run ${job.name} --retry-failed`;
+		const prefix = `Fix job ${job.name}: `;
+		for (const t of tickets.filter((t) => t.feature === `jobs-${job.name}` && t.path && t.status !== CLAIMED && t.status !== RESOLVED)) {
+			const title = String(t.title ?? "");
+			if (!title.startsWith(prefix) || !title.endsWith(" fails") || t.verify.length !== 1 || t.verify[0] !== old) continue;
+			const input = title.slice(prefix.length, -" fails".length);
+			const text = await readFile(t.path, "utf8");
+			const cut = text.search(/^## Comments[ \t]*$/m);
+			const head = cut === -1 ? text : text.slice(0, cut);
+			const next = head.replaceAll(`\`${old}\``, () => `\`shiftwork jobs run ${job.name} --item=${shellQuote(input)}\``) + text.slice(head.length);
+			if (next === text) continue;
+			await writeFile(t.path, next);
+			changed.push(relative(root, t.path));
+		}
+	}
+	return changed;
+}
+
+/** Whether an item's failure ticket is still to be worked: its file is there and not resolved. */
+async function ticketOpen(root, ticket) {
+	try {
+		return parseTicket(await readFile(join(root, ticket), "utf8")).status !== RESOLVED;
+	} catch {
+		return false;
+	}
+}
+
+/** Whether an item's failure ticket was worked and resolved: the fix is in, so the item is worth another try. */
+async function ticketResolved(root, ticket) {
+	try {
+		return parseTicket(await readFile(join(root, ticket), "utf8")).status === RESOLVED;
+	} catch {
+		return false;
+	}
 }
 
 /**
  * Run jobs (all, or those named) in order. Items run `concurrency` at a time; done items are
  * skipped, failed ones retried while attempts remain (`retries` + 1 in all). A job whose `after`
- * job failed or stopped in this run is skipped. Returns `{ code, summary }`:
+ * job failed or stopped in this run is skipped; `outcome` (name → "ok" | "failed") says the same
+ * of jobs outside this run. `item` (an input path) runs that one item of the one named job afresh,
+ * and throws when the job has no such item. Returns `{ code, summary }`:
  * code 0 all done, 2 some items failed, 3 stopped.
  */
-export async function runJobs(root, { jobs, names = [], force = false, retryFailed = false, dryRun = false, log = console.log, now = () => Date.now() } = {}) {
+export async function runJobs(root, { jobs, names = [], item = null, force = false, retryFailed = false, dryRun = false, outcome = new Map(), log = console.log, now = () => Date.now() } = {}) {
 	jobs ??= await loadJobs(root);
 	const unknown = names.filter((n) => !jobs.some((j) => j.name === n));
 	if (unknown.length) throw new Error(`unknown job(s): ${unknown.join(", ")}`);
+	if (item != null && names.length !== 1) throw new Error("--item needs exactly one job name");
+	// Tickets an earlier version wrote get today's gate before anything can fail anew. Not in a
+	// one-item run: that is a ticket's gate, in a worktree whose tracker copy is nobody's to edit.
+	if (!dryRun && item == null) {
+		try {
+			for (const path of await refreshFailureTickets(root, jobs)) log(`jobs: ${path}: Verify now re-runs its item (--item)`);
+		} catch (error) {
+			log(`jobs: earlier failure tickets not checked: ${String(error?.message ?? error).split("\n")[0]}`);
+		}
+	}
 	const selected = orderJobs(names.length ? jobs.filter((j) => names.includes(j.name)) : jobs);
-	const outcome = new Map();
 	const summary = [];
 	let stopped = false;
 	let anyFailed = false;
@@ -512,7 +581,7 @@ export async function runJobs(root, { jobs, names = [], force = false, retryFail
 			summary.push({ name: job.name, skipped: true });
 			continue;
 		}
-		const result = await runJob(root, job, { force, retryFailed, dryRun, log, now });
+		const result = await runJob(root, job, { only: item, force, retryFailed, dryRun, log, now });
 		summary.push({ name: job.name, ...result });
 		if (result.stopped) {
 			stopped = true;
@@ -525,15 +594,29 @@ export async function runJobs(root, { jobs, names = [], force = false, retryFail
 	return { code: stopped ? 3 : anyFailed ? 2 : 0, summary };
 }
 
-async function runJob(root, job, { force, retryFailed, dryRun, log, now }) {
-	const items = await jobItems(root, job);
+async function runJob(root, job, { only = null, force, retryFailed, dryRun, log, now }) {
+	let items = await jobItems(root, job);
+	if (only != null) {
+		// A failure ticket's gate names its item: it re-runs that item or fails, and never passes
+		// having run nothing (the ticket's worktree lacks an input that is not in git).
+		items = items.filter((item) => item.key === only);
+		if (!items.length) throw new Error(`job "${job.name}" has no item "${only}" in ${root}: nothing to re-run`);
+	}
+	// These start afresh whatever their state: every item with --force, the named one with --item.
+	const afresh = force || only != null;
 	const counts = { done: 0, ran: 0, failed: 0, skipped: 0, stopped: false };
 	if (!dryRun) {
 		await updateState(root, (state) => {
 			const js = jobState(state, job.name);
-			js.lastRun = new Date(now()).toISOString();
-			// A job without inputs is one action per run: every run starts it afresh.
-			if (!job.inputs || force) js.items = {};
+			// One item re-run is not a run of the job: its schedule counts from the last whole run.
+			if (only == null) js.lastRun = new Date(now()).toISOString();
+			// A job without inputs is one action per run: every run starts it afresh. An item's
+			// failure ticket stays on record through that, or each failed run would write a new one.
+			for (const key of only != null ? [only] : !job.inputs || force ? Object.keys(js.items) : []) {
+				const record = js.items[key];
+				if (record?.ticket) js.items[key] = { attempts: 0, log: record.log, ticket: record.ticket };
+				else delete js.items[key];
+			}
 			if (retryFailed) for (const r of Object.values(js.items)) if (r.status === "failed") r.attempts = 0;
 		});
 	}
@@ -541,18 +624,27 @@ async function runJob(root, job, { force, retryFailed, dryRun, log, now }) {
 	const records = state.jobs[job.name]?.items ?? {};
 	const queue = [];
 	for (const item of items) {
-		const record = dryRun && (force || !job.inputs) ? undefined : records[item.key];
-		const status = force ? "pending" : itemStatus(job, item, record, root);
+		const record = dryRun && (afresh || !job.inputs) ? undefined : records[item.key];
+		const status = afresh ? "pending" : itemStatus(job, item, record, root);
 		if (status === "done") {
 			counts.done++;
 			continue;
 		}
 		if (status === "exhausted" && !retryFailed) {
+			// Its failure ticket was resolved since: the item gets its attempts back, or it would
+			// stay failed (and hold back the jobs after this one) until someone ran --retry-failed.
+			if (record?.ticket && (await ticketResolved(root, record.ticket))) {
+				queue.push({ item, attempts: 0 });
+				continue;
+			}
 			counts.failed++;
 			counts.skipped++;
 			continue;
 		}
-		queue.push({ item, attempts: retryFailed ? 0 : (record?.attempts ?? 0) });
+		// A record still "running" is an attempt that was cut short (the runner was killed
+		// mid-item): the item is pending again, and that attempt is redone, not counted.
+		const used = record?.status === "running" ? Math.min(record.attempts ?? 1, job.retries + 1) - 1 : (record?.attempts ?? 0);
+		queue.push({ item, attempts: retryFailed ? 0 : used });
 	}
 	log(`jobs: ${job.name}: ${items.length} item(s) · ${counts.done} done · ${queue.length} to run${counts.skipped ? ` · ${counts.skipped} failed with no retries left (--retry-failed)` : ""}`);
 	if (dryRun) {
@@ -593,7 +685,8 @@ async function runJob(root, job, { force, retryFailed, dryRun, log, now }) {
 		log(`jobs: ${job.name}: ${item.input ?? "run"} failed (exit ${last.code}); log ${item.log}`);
 		if (job.ticket && attempts >= maxAttempts) {
 			const already = (await readState(root)).jobs[job.name]?.items[item.key]?.ticket;
-			if (!already) {
+			// One open ticket per failing item: a new one only once the one on record is resolved or gone.
+			if (!(already && (await ticketOpen(root, already)))) {
 				const ticket = await createFailureTicket(root, job, item, { code: last.code, attempts });
 				const rel = relative(root, ticket.path);
 				await updateState(root, (s) => {
@@ -617,13 +710,15 @@ async function runJob(root, job, { force, retryFailed, dryRun, log, now }) {
 	});
 	await Promise.all(workers);
 	if (queue.length || counts.stopped) counts.stopped = true;
-	await updateState(root, (s) => {
-		jobState(s, job.name).lastFinished = new Date(now()).toISOString();
-	});
+	if (only == null) {
+		await updateState(root, (s) => {
+			jobState(s, job.name).lastFinished = new Date(now()).toISOString();
+		});
+	}
 	return counts;
 }
 
-/** A failure ticket already written for an item is remembered, so a later failure writes no second one. */
+/** A failure ticket already written for an item is remembered, so a later failure writes no second one while it is open. */
 function keepTicket(record) {
 	return record?.ticket ? { ticket: record.ticket } : {};
 }
@@ -638,6 +733,7 @@ function appendLog(root, log, text) {
 
 /**
  * Loop over the scheduled jobs: run those due, sleep until the next is due, until STOP.
+ * A due job whose `after` job last failed (or was skipped for that) waits for its next due time.
  * Jobs without a `schedule` are not run here (`shiftwork jobs run` runs them).
  * `maxRounds` bounds the loop (tests). Resolves 3 when stopped.
  */
@@ -650,14 +746,29 @@ export async function watchJobs(root, { jobs, log = console.log, now = () => Dat
 	for (let round = 0; round < maxRounds; round++) {
 		if (stopRequested(root)) return 3;
 		const state = await readState(root);
-		const due = scheduled.filter((j) => nextDue(j.schedule, state.jobs[j.name]?.lastRun ?? null, now()) <= now());
+		const due = scheduled.filter((j) => nextDue(j.schedule, lastTurn(state, j.name).at, now()) <= now());
 		if (due.length) {
-			const { code } = await runJobs(root, { jobs, names: due.map((j) => j.name), log, now });
+			// A job and its `after` job are not always due in the same round (everyMin counts from
+			// each job's own start): an `after` job whose last turn went wrong blocks it all the same.
+			const outcome = new Map();
+			for (const name of new Set(due.flatMap((j) => j.after))) {
+				const dep = jobs.find((j) => j.name === name);
+				if (due.includes(dep)) continue;
+				if (lastTurn(state, name).skipped || (await jobCounts(root, dep, state)).failed) outcome.set(name, "failed");
+			}
+			const { code, summary } = await runJobs(root, { jobs, names: due.map((j) => j.name), outcome, log, now });
+			// A skipped job has had its turn: left due, it would come up again in the very next round.
+			const skipped = summary.filter((s) => s.skipped);
+			if (skipped.length) {
+				await updateState(root, (s) => {
+					for (const { name } of skipped) jobState(s, name).lastSkipped = new Date(now()).toISOString();
+				});
+			}
 			if (code === 3) return 3;
 			worst = Math.max(worst, code);
 			continue;
 		}
-		const next = Math.min(...scheduled.map((j) => nextDue(j.schedule, state.jobs[j.name]?.lastRun ?? null, now())));
+		const next = Math.min(...scheduled.map((j) => nextDue(j.schedule, lastTurn(state, j.name).at, now())));
 		if (next === Infinity) {
 			log("jobs: no scheduled job will ever be due again");
 			return worst;
@@ -676,6 +787,13 @@ function defaultSleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** A job's last turn in the schedule: `at` (ISO, or null) its last start, or a later skip by `jobs watch` (`skipped`). */
+function lastTurn(state, name) {
+	const { lastRun = null, lastSkipped = null } = state.jobs[name] ?? {};
+	const skipped = lastSkipped != null && !(lastRun > lastSkipped);
+	return { at: skipped ? lastSkipped : lastRun, skipped };
+}
+
 function describeSchedule(schedule) {
 	if (!schedule) return "manual";
 	if (schedule.everyMin) return `every ${schedule.everyMin} min`;
@@ -689,6 +807,8 @@ const USAGE = `usage: shiftwork jobs <list|run|watch|status> [options]
   list                         Jobs, schedule, next due time, item counts
   run [name...] [--force] [--retry-failed] [--dry-run]
                                Run jobs (all, or the named ones) in order/after order
+  run <name> --item <input>    Run that one item of the job afresh; an error (exit 1) when
+                               the job has no such item (a failure ticket's Verify)
   watch                        Run scheduled jobs when due, until STOP or Ctrl-C
   status [name...]             Per-item state: failed items with their log, pending ones
   --dir <path>                 Repo root (default: current directory)`;
@@ -700,6 +820,7 @@ export async function jobsCommand(argv, { log = console.log } = {}) {
 		allowPositionals: true,
 		options: {
 			dir: { type: "string" },
+			item: { type: "string" },
 			force: { type: "boolean", default: false },
 			"retry-failed": { type: "boolean", default: false },
 			"dry-run": { type: "boolean", default: false },
@@ -720,7 +841,7 @@ export async function jobsCommand(argv, { log = console.log } = {}) {
 		case "run": {
 			const signals = values["dry-run"] ? null : installSignalStop({ root, log: console.error });
 			try {
-				const { code, summary } = await runJobs(root, { names, force: values.force, retryFailed: values["retry-failed"], dryRun: values["dry-run"], log });
+				const { code, summary } = await runJobs(root, { names, item: values.item, force: values.force, retryFailed: values["retry-failed"], dryRun: values["dry-run"], log });
 				if (!values["dry-run"]) for (const s of summary) if (!s.skipped) log(`jobs: ${s.name}: ${s.done} done · ${s.failed} failed${s.stopped ? " · stopped" : ""}`);
 				return code;
 			} finally {
@@ -745,8 +866,7 @@ async function listJobs(root, { log }) {
 	const state = await readState(root);
 	for (const job of jobs) {
 		const c = await jobCounts(root, job, state);
-		const last = state.jobs[job.name]?.lastRun ?? null;
-		const due = job.schedule ? new Date(nextDue(job.schedule, last)).toLocaleString() : "—";
+		const due = job.schedule ? new Date(nextDue(job.schedule, lastTurn(state, job.name).at)).toLocaleString() : "—";
 		const after = job.after.length ? ` · after ${job.after.join(", ")}` : "";
 		log(`${job.name}  [${describeSchedule(job.schedule)}${after}]  next: ${due}  items: ${c.done}/${c.total} done · ${c.failed} failed · ${c.pending} pending`);
 	}

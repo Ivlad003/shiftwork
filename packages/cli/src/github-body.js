@@ -38,16 +38,37 @@ function sectionCut(rest) {
 	return cuts.length ? Math.min(...cuts) : rest.length;
 }
 
-/** Replace the spec's `## Issue` section. The tickets table and later headings stay. */
+/** Where the issue text in a spec's `## Issue` section ends. The text is the issue as its author
+ * wrote it, `##` headings and all, so only this line — never a heading — can say where it stops. */
+export const ISSUE_END = "<!-- shiftwork:issue:end -->";
+
+/** The `## Issue` section of a spec: the heading, the issue text, the end line. */
+export function issueSection(body) {
+	return `## Issue\n\n${String(body ?? "").trim()}\n\n${ISSUE_END}\n`;
+}
+
+/**
+ * Where the issue text ends in what follows `## Issue`, as `[end, restart]`: the last `ISSUE_END`
+ * line when there is one. A spec written before that line existed ends its issue text at
+ * `## Clarifications` or the tickets table — what Shiftwork itself puts after it — and not at
+ * the first `##` heading, which is usually one of the issue's own.
+ */
+function issueTextEnd(rest) {
+	const marker = [...rest.matchAll(/^<!-- shiftwork:issue:end -->[ \t]*$/gm)].at(-1);
+	if (marker) return [marker.index, marker.index + marker[0].length];
+	const cuts = [rest.search(/^## Clarifications[ \t]*$/m), rest.search(/^<!-- shiftwork:tickets:start -->/m)].filter((index) => index >= 0);
+	const end = cuts.length ? Math.min(...cuts) : rest.length;
+	return [end, end];
+}
+
+/** Replace the spec's `## Issue` section — all of the old issue text, whatever headings it has. What follows it stays. */
 export function replaceIssueSection(spec, body) {
 	const text = String(spec ?? "");
-	const chunk = `${String(body ?? "").trim()}\n`;
 	const match = /^## Issue[ \t]*$/m.exec(text);
-	if (!match) return `${text.trimEnd()}\n\n## Issue\n\n${chunk}`;
+	if (!match) return `${text.trimEnd()}\n\n${issueSection(body)}`;
 	const rest = text.slice(match.index + match[0].length);
-	const end = sectionCut(rest);
-	const after = rest.slice(end).replace(/^\n/, "");
-	return `${text.slice(0, match.index)}## Issue\n\n${chunk}\n${after}`;
+	const after = rest.slice(issueTextEnd(rest)[1]).replace(/^\n+/, "");
+	return `${text.slice(0, match.index)}${issueSection(body)}${after ? `\n${after}` : ""}`;
 }
 
 /** Append one clarification under `## Clarifications`, above the tickets table. */

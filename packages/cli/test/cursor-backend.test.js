@@ -82,7 +82,7 @@ test("a recorded real cursor-agent transcript maps to two turns, the reply text,
 	assert.ok(events.some((e) => e.type === "text" && /creating `hello\.txt`/i.test(e.text)), "first assistant message");
 	assert.ok(events.some((e) => e.type === "text" && /DONE/.test(e.text)));
 	assert.ok(!events.some((e) => e.type === "text" && /I will create/.test(e.text)), "thinking chunks are not reply text");
-	assert.deepEqual(events.find((e) => e.type === "context"), { type: "context", tokens: 27459 });
+	assert.ok(!events.some((e) => e.type === "context"), "the result's usage is the whole run's: not the size of any one context");
 	assert.ok(!events.some((e) => e.type === "cost"), "cursor-agent does not report cost in this transcript");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "stop" });
 	assert.equal(events.filter((e) => e.type === "end").length, 1);
@@ -243,7 +243,6 @@ test("the Cursor mapper counts one turn per assistant message, carries the resul
 	assert.deepEqual(map({ type: "result", subtype: "success", is_error: false, result: "First.Second.", usage: { inputTokens: 100, outputTokens: 5, cacheReadTokens: 40, cacheWriteTokens: 10 } }), [
 		{ type: "text", text: "Second." },
 		{ type: "turn", model: "Auto", usage: { input: 150, output: 5, totalTokens: 155 }, costUsd: 0 },
-		{ type: "context", tokens: 150 },
 		{ type: "end", stopReason: "stop" },
 	]);
 	assert.deepEqual(map.flush(), []);
@@ -259,6 +258,44 @@ test("the Cursor mapper counts one turn per assistant message, carries the resul
 		{ type: "cost", costUsd: 0.02 },
 		{ type: "end", stopReason: "stop" },
 	]);
+});
+
+test("a long run's summed input is never reported as context fill", async () => {
+	const { applyProfileContext, createMeter } = await import("shiftwork-core");
+	// 40 model calls of about 60k tokens each: the result's usage is their sum, 12 windows of 200k.
+	const map = createCursorMapper();
+	const events = [map({ type: "system", subtype: "init", model: "Auto" })];
+	for (let call = 0; call < 40; call++) events.push(map({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `step ${call}` }] } }));
+	events.push(map({ type: "result", subtype: "success", is_error: false, result: "", usage: { inputTokens: 40 * 60_000, outputTokens: 4_000, cacheReadTokens: 0, cacheWriteTokens: 0 } }));
+
+	// Counted the way the runner counts a shift on a 200k window.
+	const meter = createMeter({ maxContextPct: 90 });
+	const limits = events.flat().map((event) => meter.observe(applyProfileContext(event, 200_000)));
+	assert.equal(meter.snapshot().contextPct, 0, "no per-request figure in the stream: unknown, not 1200%");
+	assert.ok(!limits.some((limit) => limit?.kind === "maxContextPct"));
+	assert.equal(meter.snapshot().tokens, 40 * 60_000 + 4_000, "the tokens themselves are still counted");
+});
+
+test("a custom command: a path with a space runs, and a missing one is the 'command not found' the runner knows", { timeout: 30_000 }, async () => {
+	const dir = join(await mkdtemp(join(tmpdir(), "sw-cursor-space-")), "my tools");
+	await mkdir(dir);
+	await writeFile(join(dir, "cursor-agent"), fakeScript({ script: [{ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }, { type: "result", subtype: "success", is_error: false, result: "ok" }] }));
+	await chmod(join(dir, "cursor-agent"), 0o755);
+	const run = async (command) => {
+		const cwd = await mkdtemp(join(tmpdir(), "sw-cursor-cmd-"));
+		const shift = await createCursorBackend({ command, env: { CURSOR_API_KEY: "" } }).startShift({ cwd, route: { model: "auto", skills: { paths: [], preload: [], restricted: false } }, prompt: "p", systemPrompt: "s" });
+		const events = [];
+		for await (const event of shift.events) events.push(event);
+		return events;
+	};
+
+	const found = await run(join(dir, "cursor-agent"));
+	assert.equal(found.filter((e) => e.type === "turn").length, 1, JSON.stringify(found));
+	assert.deepEqual(found.at(-1), { type: "end", stopReason: "stop" });
+	// The runner cools a backend whose error starts with "<its usual command>: command not found".
+	const missing = await run(join(dir, "no-such-cursor-agent"));
+	assert.match(missing.find((e) => e.type === "error").message, /^cursor-agent: command not found \(.*my tools\/no-such-cursor-agent\)$/);
+	assert.deepEqual(missing.at(-1), { type: "end", stopReason: "error" });
 });
 
 const live = process.env.SHIFTWORK_LIVE_CURSOR === "1" ? test : test.skip;

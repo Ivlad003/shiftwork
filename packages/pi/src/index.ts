@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { frontier, loadConfig, loadTickets, openRunState, skillsForModel, type RunState, type RunStateWorker } from "shiftwork-core";
+import { frontier, loadConfig, loadTickets, openRunState, skillsForModel, workerLabel, type RunState, type RunStateWorker } from "shiftwork-core";
 
 const WIDGET = "shiftwork";
 const POLL_MS = 1000;
@@ -223,7 +223,8 @@ function widgetLines(state: RunState): string[] {
 
 function workerLines(worker: RunStateWorker): string[] {
 	const t = worker.ticket;
-	const head = `  ${t?.feature ?? "?"}/${t?.number ?? "?"} ${t?.title ?? ""}`.trimEnd() + ` · shift ${worker.shift ?? 1} · attempt ${worker.attempt ?? 1}`;
+	// `advisor call` for an advisor call's entry, which takes no shift number; `shift N · attempt M` otherwise.
+	const head = `  ${t?.feature ?? "?"}/${t?.number ?? "?"} ${t?.title ?? ""}`.trimEnd() + ` · ${workerLabel(worker)}`;
 	const usage = worker.usage ?? { tokens: 0, costUsd: 0, turns: 0, contextPct: 0 };
 	const parts = [
 		worker.model ?? "?",

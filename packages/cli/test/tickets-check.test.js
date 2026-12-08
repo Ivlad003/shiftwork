@@ -79,6 +79,9 @@ test("a plan that set needs-info itself, with no runner-recorded outcome, does n
 		"\n## Comments\n\n### Shift 1 — pi glm-5.3 (medium)\n- Outcome: new attempt\n",
 		// An earlier needs-info outcome, answered since: the latest outcome is what counts.
 		"\n## Comments\n\n### Shift 1 — pi glm-5.3\n- Outcome: needs-info: Which db?\n\n### Shift 2 — pi glm-5.3\n- Outcome: new attempt\n",
+		// The question was answered and a new shift is at work: the old outcome is not this round's.
+		"\n## Comments\n\n### Shift 1 — pi glm-5.3\n- Outcome: needs-info: Which db?\n\n### Reply from @alice\n\n> Postgres.\n",
+		"\n## Comments\n\n### Shift 1 — pi glm-5.3\n- Outcome: needs-info: Which db?\n\n### Handoff\n\nStill reading the schema.\n",
 		// The line outside ## Comments is the agent's text, not the runner's record.
 		"\n- Outcome: needs-info: I wrote this myself\n",
 	]) {
@@ -266,6 +269,27 @@ test("an unknown github subcommand prints help and exits 1", async () => {
 	assert.match(result.stdout, /shiftwork github labels \[--create\] \[--dir <path>\]/);
 });
 
+test("an unknown command says so on stderr and exits 1; help still exits 0", async () => {
+	const unknown = await exec(["statsu"]);
+	assert.equal(unknown.code, 1);
+	assert.match(unknown.stderr, /unknown command "statsu"/);
+	assert.match(unknown.stderr, /shiftwork tickets check <feature>/);
+	assert.equal(unknown.stdout, "");
+
+	for (const args of [[], ["help"], ["-h"], ["--help"]]) {
+		const help = await exec(args);
+		assert.equal(help.code, 0, args.join(" "));
+		assert.match(help.stdout, /shiftwork tickets check <feature>/);
+	}
+});
+
+test("an unknown tickets subcommand exits 1, so a mistyped verify gate does not pass", async () => {
+	const typo = await exec(["tickets", "chek", "feat"]);
+	assert.equal(typo.code, 1);
+	assert.match(typo.stdout, /shiftwork tickets check <feature>/);
+	assert.equal((await exec(["tickets"])).code, 0);
+});
+
 const execCwd = async (args, cwd) => {
 	const agentDir = await mkdtemp(join(tmpdir(), "sw-agent-"));
 	const cache = await mkdtemp(join(tmpdir(), "sw-cache-"));
@@ -446,4 +470,129 @@ test("an acyclic diamond passes", async () => {
 	assert.deepEqual(direct.problems, []);
 	assert.equal(direct.ok, true);
 	assert.equal(direct.ready, 3);
+});
+
+// Skills lines (focus-and-advisor ticket 04): with the config's skill groups, a counted ticket's
+// `**Skills:**` line may name only those groups, separated by spaces.
+
+const skillGroups = { core: ["core-skill"], git: ["git-skill"], design: [] };
+const withSkills = (skills, options = {}) => ticket(options).replace("**Verify:**", `**Skills:** ${skills}\n\n**Verify:**`);
+
+test("skills: an unknown group in a Skills line fails with the unknown-group problem, and the ticket does not count", async () => {
+	const root = await repo({ "f/01-plan.md": plan(), "f/02-build.md": withSkills("+nosuch") });
+
+	const direct = await checkFeatureTickets({ root, feature: "f", skillGroups });
+
+	assert.equal(direct.ok, false);
+	assert.equal(direct.ready, 0);
+	assert.deepEqual(direct.problems, ['f/02: unknown skill group "nosuch"', "f: only 0 of 1 required ticket ready besides 01"]);
+});
+
+test("skills: comma-separated tokens fail with the comma problem; every unknown group is still named once", async () => {
+	const root = await repo({
+		"f/01-plan.md": plan(),
+		"f/02-build.md": withSkills("+core, -git"),
+		"f/03-more.md": withSkills("+core,+nosuch -nosuch -git", { number: "03" }),
+		"f/04-bare.md": withSkills("+", { number: "04" }),
+	});
+
+	const direct = await checkFeatureTickets({ root, feature: "f", skillGroups });
+
+	assert.equal(direct.ok, false);
+	assert.deepEqual(direct.problems, [
+		"f/02: separate Skills tokens with spaces, not commas",
+		'f/03: unknown skill group "nosuch"',
+		"f/03: separate Skills tokens with spaces, not commas",
+		'f/04: unknown skill group ""',
+		"f: only 0 of 1 required ticket ready besides 01",
+	]);
+});
+
+test("skills: known groups pass, as +group, -group or a bare name", async () => {
+	const root = await repo({
+		"f/01-plan.md": plan(),
+		"f/02-build.md": withSkills("+core -git"),
+		"f/03-more.md": withSkills("design", { number: "03" }),
+		"f/04-none.md": ticket({ number: "04" }),
+	});
+
+	const direct = await checkFeatureTickets({ root, feature: "f", min: 3, skillGroups });
+
+	assert.deepEqual(direct.problems, []);
+	assert.equal(direct.ok, true);
+	assert.equal(direct.ready, 3);
+});
+
+test("skills: without skillGroups no Skills line is validated", async () => {
+	const root = await repo({
+		"f/01-plan.md": plan(),
+		"f/02-build.md": withSkills("+nosuch"),
+		"f/03-more.md": withSkills("+core, -git", { number: "03" }),
+	});
+
+	const direct = await checkFeatureTickets({ root, feature: "f", min: 2 });
+
+	assert.deepEqual(direct.problems, []);
+	assert.equal(direct.ok, true);
+	assert.equal(direct.ready, 2);
+});
+
+test("skills: a ticket before ready-for-agent is not validated, like its other lines", async () => {
+	const root = await repo({ "f/01-plan.md": plan(), "f/02-build.md": ticket(), "f/03-draft.md": withSkills("+nosuch", { number: "03", status: "needs-triage" }) });
+
+	const direct = await checkFeatureTickets({ root, feature: "f", skillGroups });
+
+	assert.deepEqual(direct.problems, []);
+	assert.equal(direct.ok, true);
+});
+
+test("skills: `tickets check` validates Skills lines against the loaded config, and skips that when the config does not load", async () => {
+	const root = await repo({ "f/01-plan.md": plan(), "f/02-build.md": withSkills("+nosuch"), "f/03-more.md": withSkills("+core, -git", { number: "03" }) });
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	const config = join(root, ".shiftwork", "shiftwork.json");
+
+	await writeFile(config, JSON.stringify({ model: "fake/m1", skillGroups, skillSources: { "core-skill": "skills/core", "git-skill": "skills/git" } }));
+	const checked = await exec(["tickets", "check", "f", "--dir", root]);
+	assert.equal(checked.code, 1);
+	assert.deepEqual(checked.stdout.trim().split("\n"), [
+		'f/02: unknown skill group "nosuch"',
+		"f/03: separate Skills tokens with spaces, not commas",
+		"f: only 0 of 1 required ticket ready besides 01",
+	]);
+
+	// No groups in a config that loads: every group a Skills line names is unknown, as in the runner.
+	await writeFile(config, JSON.stringify({ model: "fake/m1" }));
+	assert.match((await exec(["tickets", "check", "f", "--dir", root])).stdout, /^f\/02: unknown skill group "nosuch"$/m);
+
+	// A config that does not load (invalid here; the temp repos above have none at all): no Skills check.
+	await writeFile(config, JSON.stringify({ model: "fake/m1", maxAttempts: 0, skillGroups }));
+	const skipped = await exec(["tickets", "check", "f", "--dir", root]);
+	assert.equal(skipped.code, 0, skipped.stdout + skipped.stderr);
+	assert.equal(skipped.stdout, "f: 2 ready tickets besides 01 (need 1)\n");
+});
+
+// Focus and Advisor lines (focus-and-advisor ticket 06): the runner ignores any value but on, off
+// and shadow, so the plan gate names it.
+
+const withLine = (line, options = {}) => ticket(options).replace("**Verify:**", `${line}\n\n**Verify:**`);
+
+test("arm lines: **Focus:** maybe fails with its problem; on, off and shadow in any case pass", async () => {
+	const root = await repo({
+		"f/01-plan.md": plan(),
+		"f/02-build.md": withLine("**Focus:** maybe"),
+		"f/03-more.md": withLine("**Advisor:** yes\n**Focus:** Shadow", { number: "03" }),
+		"f/04-fine.md": withLine("**Focus:** ON\n**Advisor:** off", { number: "04" }),
+		"f/05-draft.md": withLine("**Focus:** maybe", { number: "05", status: "needs-triage" }),
+	});
+
+	const direct = await checkFeatureTickets({ root, feature: "f" });
+
+	assert.equal(direct.ok, false);
+	assert.deepEqual(direct.problems, ["f/02: **Focus:** must be on, off or shadow", "f/03: **Advisor:** must be on, off or shadow"]);
+	// The runner still works such a ticket (the value is ignored), so it still counts.
+	assert.equal(direct.ready, 3);
+
+	const result = await exec(["tickets", "check", "f", "--dir", root]);
+	assert.equal(result.code, 1);
+	assert.match(result.stdout, /^f\/02: \*\*Focus:\*\* must be on, off or shadow$/m);
 });

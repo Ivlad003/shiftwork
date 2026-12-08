@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -86,6 +86,20 @@ test("the plan ticket asks for a Type: research ticket 02 only when the issue ne
 	assert.match(plan, /`test -s \.scratch\/gh-8-support-github-issues\/research\.md`/);
 	assert.match(plan, /`\*\*Blocked by:\*\*`/);
 	assert.match(plan, /otherwise skip it/);
+});
+
+test("the plan ticket's checklist names `shiftwork skills` for the groups a Skills line may use", async () => {
+	const dir = await root();
+	await importIssues({ root: dir, github: stubGitHub({ issues: [issue()] }).github, config: { github: {} }, now });
+
+	const plan = await readFile(join(dir, ".scratch", "gh-8-support-github-issues", "issues", "01-plan.md"), "utf8");
+	const ticket = parseTicket(plan);
+	const box = ticket.checkboxes.find((c) => c.text.includes("`shiftwork skills`"));
+	assert.ok(box, "a checklist item names `shiftwork skills`");
+	assert.equal(box.done, false);
+	assert.match(box.text, /`\*\*Skills:\*\*` line/);
+	assert.match(box.text, /separated by spaces/);
+	assert.match(box.text, /never commas/);
 });
 
 test("an empty issue imports ticket 01 as needs-info and records a blank description", async () => {
@@ -235,4 +249,90 @@ test(".shiftwork/shiftwork-github.json (and its legacy .pi/ path) is in .gitigno
 	const gitignore = await readFile(join(repoRoot, ".gitignore"), "utf8");
 	assert.match(gitignore, /^\.shiftwork\/shiftwork-github\.json$/m);
 	assert.match(gitignore, /^\.pi\/shiftwork-github\.json$/m);
+});
+
+/** A feature an earlier import and run left under `.scratch/`: its spec and its tickets by status. */
+async function existingFeature(dir, feature, statuses) {
+	const issues = join(dir, ".scratch", feature, "issues");
+	await mkdir(issues, { recursive: true });
+	await writeFile(join(dir, ".scratch", feature, "spec.md"), "# Spec: the old title\n\n**Status:** ready-for-agent\n\n## Issue\n\nThe old text.\n\n## Clarifications\n\nAn answer.\n");
+	const files = {};
+	for (const [number, status] of Object.entries(statuses)) {
+		const name = number === "01" ? "01-plan.md" : `${number}-work.md`;
+		files[name] = `# ${number}: Ticket ${number}\n\n**Status:** ${status}\n**Verify:** \`npm test\`\n\n- [x] It works\n\n## Comments\n\n### Shift 1 — pi fake/m1 (low)\n- Outcome: ${status}\n`;
+		await writeFile(join(issues, name), files[name]);
+	}
+	return files;
+}
+
+test("an issue whose feature already has its ticket 01 is adopted, never written again: nothing is posted twice", async () => {
+	const dir = await root();
+	// The state file is not in git: a fresh clone has the tickets and no record of the import.
+	const files = await existingFeature(dir, "gh-8-the-old-title", { "01": "resolved", "02": "resolved" });
+	const spec = await readFile(join(dir, ".scratch", "gh-8-the-old-title", "spec.md"), "utf8");
+	const { github } = stubGitHub({ issues: [issue()] });
+
+	const result = await importIssues({ root: dir, github, config: { github: {} }, now });
+
+	assert.deepEqual(result.imported.map((i) => [i.number, i.feature, i.existing]), [[8, "gh-8-the-old-title", true]]);
+	assert.deepEqual(await readdir(join(dir, ".scratch")), ["gh-8-the-old-title"], "no second feature under the issue's new title");
+	assert.equal(await readFile(join(dir, ".scratch", "gh-8-the-old-title", "spec.md"), "utf8"), spec);
+	for (const [name, text] of Object.entries(files)) {
+		assert.equal(await readFile(join(dir, ".scratch", "gh-8-the-old-title", "issues", name), "utf8"), text, `${name} keeps its status and history`);
+	}
+	assert.deepEqual((await readIssueState(dir)).issues["8"], {
+		number: 8,
+		feature: "gh-8-the-old-title",
+		title: "Support GitHub issues",
+		importedAt: "2026-10-01T10:00:00.000Z",
+		lastCommentId: null,
+		commentsSeen: 0,
+		ownComments: [],
+		posted: ["started:01", "resolved:01", "started:02", "resolved:02", "summary", "done", "done-label"],
+	});
+	assert.deepEqual(await importIssues({ root: dir, github, config: { github: {} }, now }), { imported: [], skipped: [] });
+});
+
+test("an adopted feature with open work records only what its resolved tickets already posted", async () => {
+	const dir = await root();
+	await existingFeature(dir, "gh-8-support-github-issues", { "01": "resolved", "02": "needs-info", "03": "ready-for-agent" });
+	const { github } = stubGitHub({ issues: [issue()] });
+
+	await importIssues({ root: dir, github, config: { github: {} }, now });
+
+	assert.deepEqual((await readIssueState(dir)).issues["8"].posted, ["started:01", "resolved:01"]);
+	assert.match(await readFile(join(dir, ".scratch", "gh-8-support-github-issues", "issues", "01-plan.md"), "utf8"), /\*\*Status:\*\* resolved/);
+});
+
+test("the state is saved after every issue: a poll that fails halfway imports nothing twice", async () => {
+	const dir = await root();
+	const config = { github: { labels: { in: "shiftwork" } } };
+	const { github } = stubGitHub({ issues: [issue({ number: 8, labels: ["shiftwork"] }), issue({ number: 9, title: "Second", author: "stranger", labels: ["shiftwork"] })] });
+	const labelActor = github.labelActor;
+	github.labelActor = async () => {
+		throw new Error("gh: HTTP 502");
+	};
+
+	await assert.rejects(importIssues({ root: dir, github, config, now }), /HTTP 502/);
+
+	assert.deepEqual(Object.keys((await readIssueState(dir)).issues), ["8"], "issue 8 is recorded although the poll failed on 9");
+	// A run in between worked the plan; the next poll must leave it alone.
+	const plan = join(dir, ".scratch", "gh-8-support-github-issues", "issues", "01-plan.md");
+	await writeFile(plan, (await readFile(plan, "utf8")).replace("ready-for-agent", "resolved"));
+	github.labelActor = labelActor;
+	const second = await importIssues({ root: dir, github, config, now });
+	assert.deepEqual(second.imported, []);
+	assert.match(await readFile(plan, "utf8"), /\*\*Status:\*\* resolved/);
+});
+
+test("a feature folder without a ticket 01 is not an earlier import: the spec and the plan ticket are written beside what is there", async () => {
+	const dir = await root();
+	await existingFeature(dir, "gh-8-support-github-issues", { "02": "resolved" });
+	const { github } = stubGitHub({ issues: [issue()] });
+
+	const result = await importIssues({ root: dir, github, config: { github: {} }, now });
+
+	assert.equal(result.imported[0].existing, undefined);
+	assert.deepEqual((await readdir(join(dir, ".scratch", "gh-8-support-github-issues", "issues"))).sort(), ["01-plan.md", "02-work.md"]);
+	assert.deepEqual((await readIssueState(dir)).issues["8"].posted, []);
 });

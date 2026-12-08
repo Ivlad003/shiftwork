@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openRunState, openTracker, runFrontier } from "../src/index.js";
+import { openRunState, openTracker, runFrontier, workerLabel } from "../src/index.js";
 import { fakeBackend, fileVerify } from "./fake-backend.js";
 import { makeRepo, ticket } from "./helpers.js";
 
@@ -173,6 +173,39 @@ test("dual candidates of one ticket are separate workers; removing the ticket re
 	assert.deepEqual((await state.read()).workers, []);
 });
 
+test("workerLabel: an advisor call's entry reads advisor call, every other entry shift N · attempt M", async () => {
+	assert.equal(workerLabel({ attempt: "advice", shift: "advice", model: "adv/a1" }), "advisor call");
+	assert.equal(workerLabel({ attempt: 1, shift: 2, model: "fake/m1" }), "shift 2 · attempt 1");
+	// The other labelled entries keep today's form, and a missing number reads as 1 or the stand-in given.
+	assert.equal(workerLabel({ attempt: 1, shift: "A" }), "shift A · attempt 1");
+	assert.equal(workerLabel({ attempt: "review", shift: "review" }), "shift review · attempt review");
+	assert.equal(workerLabel({}), "shift 1 · attempt 1");
+	assert.equal(workerLabel({ attempt: 2 }, "?"), "shift ? · attempt 2");
+	assert.equal(workerLabel(undefined), "shift 1 · attempt 1");
+
+	// An advisor call's entry as the runner publishes it, next to the worker's own entry of the ticket.
+	const root = await makeRepo({});
+	const state = openRunState(root);
+	await state.update({ pid: process.pid, running: true, workers: [] });
+	await state.updateWorker({ feature: "f", number: "01" }, { ticket: { feature: "f", number: "01" }, attempt: 1, shift: 2, model: "fake/m1" });
+	await state.updateWorker({ feature: "f", number: "01", dual: "advice" }, { ticket: { feature: "f", number: "01" }, attempt: "advice", shift: "advice", model: "adv/a1" });
+	assert.deepEqual((await state.read()).workers.map((w) => workerLabel(w)), ["shift 2 · attempt 1", "advisor call"]);
+});
+
+test("workerLabel: a focus call's entry reads focus call, beside the ticket's own entry", async () => {
+	assert.equal(workerLabel({ attempt: "focus", shift: "focus", model: "fake/q1" }), "focus call");
+	assert.equal(workerLabel({ attempt: 1, shift: "focus" }), "focus call", "the label decides, not the attempt");
+	const root = await makeRepo({});
+	const state = openRunState(root);
+	await state.update({ pid: process.pid, running: true, workers: [] });
+	// As the runner publishes it: the focus call's own entry first, gone before the first shift's.
+	await state.updateWorker({ feature: "f", number: "01", dual: "focus" }, { ticket: { feature: "f", number: "01" }, attempt: "focus", shift: "focus", model: "fake/q1" });
+	assert.deepEqual((await state.read()).workers.map((w) => workerLabel(w)), ["focus call"]);
+	await state.removeWorker({ feature: "f", number: "01", dual: "focus" });
+	await state.updateWorker({ feature: "f", number: "01" }, { ticket: { feature: "f", number: "01" }, attempt: 1, shift: 1, model: "fake/m1" });
+	assert.deepEqual((await state.read()).workers.map((w) => workerLabel(w)), ["shift 1 · attempt 1"]);
+});
+
 test("a legacy single-runner run state still reads as one runner with one worker", async () => {
 	const root = await makeRepo({});
 	await mkdir(join(root, ".shiftwork"), { recursive: true });
@@ -196,4 +229,51 @@ test("a legacy single-runner run state still reads as one runner with one worker
 	assert.equal(read.workers.length, 1);
 	assert.equal(read.workers[0].ticket.number, "01");
 	assert.equal(read.workers[0].shift, 3);
+});
+
+test("one failed write does not stop the writes after it", async () => {
+	const root = await makeRepo({});
+	const state = openRunState(root);
+	await state.update({ pid: process.pid, running: true, startedAt: new Date().toISOString() });
+
+	// The state file's place is taken by a directory: this write cannot land.
+	const { rename, rm } = await import("node:fs/promises");
+	await rename(state.path, `${state.path}.aside`);
+	await mkdir(state.path);
+	await state.update({ running: true, feature: "lost" });
+	await rm(state.path, { recursive: true });
+	await rename(`${state.path}.aside`, state.path);
+
+	await state.update({ running: false, finishedAt: new Date().toISOString() });
+	const read = await openRunState(root).read();
+	assert.equal(read.running, false, "the update after the failed one is written");
+	assert.ok(read.finishedAt);
+});
+
+test("a run that starts sweeps out the runs that are over: summary is not every run ever", async () => {
+	const root = await makeRepo({});
+	const gone = await new Promise((resolve) => {
+		const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
+		child.on("exit", () => resolve(child.pid));
+	});
+	const state = openRunState(root);
+	// Two earlier runs: one finished cleanly, one whose process died mid-run.
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	await writeFile(
+		state.path,
+		JSON.stringify({
+			runners: [
+				{ pid: gone, running: false, startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T01:00:00Z", summary: { resolved: 3, needsInfo: 1, reopened: 0 } },
+				{ pid: gone + 1_000_000, running: true, startedAt: "2026-01-02T00:00:00Z", summary: { resolved: 2, needsInfo: 0, reopened: 0 } },
+			],
+		}),
+	);
+	assert.equal((await state.read()).summary.resolved, 5);
+
+	await state.update({ pid: process.pid, running: true, startedAt: new Date().toISOString(), summary: { resolved: 0, needsInfo: 0, reopened: 0 } });
+	await state.update({ summary: { resolved: 1, needsInfo: 0, reopened: 0 } });
+
+	const read = await state.read();
+	assert.deepEqual(read.runners.map((r) => r.pid), [process.pid]);
+	assert.deepEqual(read.summary, { resolved: 1, needsInfo: 0, reopened: 0 });
 });

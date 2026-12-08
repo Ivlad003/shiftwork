@@ -1,15 +1,20 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { LEGACY_DIR, legacyFiles, SHIFTWORK_DIR } from "shiftwork-core";
 
+import { JOBS_FILE, JOBS_STATE_FILE } from "./jobs.js";
+import { hasLegacySkillsExclude, LEGACY_SKILLS_EXCLUDE, withoutLegacySkillsExclude } from "./skills-exclude.js";
+
 /**
  * `shiftwork migrate [--dry-run] [--dir <path>]` (GitHub #14): move Shiftwork's own files
- * (`shiftwork.json`, `shiftwork-*.json|md`, locks) from `.pi/` to `.shiftwork/`. pi's own
- * files (`settings.json`, `skills/`, `prompts/`, …) stay in `.pi/`. A file already in
- * `.shiftwork/` is skipped, never overwritten. Refused (exit 1) while a runner is live.
- * Returns the exit code.
+ * (`shiftwork.json`, `shiftwork-*.json|md`, locks, `jobs.json`, `jobs-state.json`) from `.pi/`
+ * to `.shiftwork/`. pi's own files (`settings.json`, `skills/`, `prompts/`, …) stay in `.pi/`.
+ * A file already in `.shiftwork/` is skipped, never overwritten. It also takes the
+ * `.agents/skills/` line an earlier version left in the repository's `info/exclude` out again
+ * (see skills-exclude.js). Refused (exit 1) while a runner is live. Returns the exit code.
  */
 export async function migrate(argv, { log = console.log, error = console.error } = {}) {
 	const { values } = parseArgs({ args: argv, options: { dir: { type: "string" }, "dry-run": { type: "boolean" } } });
@@ -22,11 +27,24 @@ export async function migrate(argv, { log = console.log, error = console.error }
 		return 1;
 	}
 
-	const files = legacyFiles(root);
-	if (!files.length) {
+	// The jobs file and its item state lack the `shiftwork` prefix `legacyFiles` goes by: left in
+	// `.pi/`, `shiftwork jobs` would find no jobs once `.shiftwork/` exists.
+	const jobsFiles = [JOBS_FILE, JOBS_STATE_FILE].filter((name) => existsSync(join(root, LEGACY_DIR, name)));
+	const files = [...legacyFiles(root), ...jobsFiles].sort();
+	const exclude = legacyExclude(root);
+	if (!files.length && !exclude) {
 		log(`nothing to migrate: no Shiftwork files under ${LEGACY_DIR}/`);
 		return 0;
 	}
+	if (exclude) {
+		const where = relative(root, exclude.path) || exclude.path;
+		if (dryRun) log(`would remove the "${LEGACY_SKILLS_EXCLUDE}" line from ${where}`);
+		else {
+			writeFileSync(exclude.path, withoutLegacySkillsExclude(exclude.text));
+			log(`removed the "${LEGACY_SKILLS_EXCLUDE}" line from ${where}: an earlier version wrote it, and it hid every skill under .agents/skills/ from git (shifts now hide only their own links)`);
+		}
+	}
+	if (!files.length) return 0;
 	if (!dryRun) await mkdir(join(root, SHIFTWORK_DIR), { recursive: true });
 	let moved = 0;
 	for (const name of files) {
@@ -46,6 +64,17 @@ export async function migrate(argv, { log = console.log, error = console.error }
 	}
 	if (!dryRun) log(`${moved} file${moved === 1 ? "" : "s"} moved; pi's own files stay in ${LEGACY_DIR}/`);
 	return 0;
+}
+
+/** The repository's `info/exclude` when it still has the line an earlier version left: `{ path, text }`, else null (also outside a git repo). */
+function legacyExclude(root) {
+	try {
+		const path = resolve(root, execFileSync("git", ["rev-parse", "--git-path", "info/exclude"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+		const text = readFileSync(path, "utf8");
+		return hasLegacySkillsExclude(text) ? { path, text } : null;
+	} catch {
+		return null;
+	}
 }
 
 /** Live runner pids recorded in either run-state file (`.pi/` or `.shiftwork/`). */

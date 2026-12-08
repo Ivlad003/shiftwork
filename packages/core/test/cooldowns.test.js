@@ -40,3 +40,25 @@ test("two writers through separate stores never lose a cooldown (the shared lock
 	const active = await openCooldowns(root).active();
 	assert.equal(active.length, 100, "all 100 cooldowns of both writers must be present");
 });
+
+test("a shorter cooldown never cuts a longer one short; a later end still pushes it out", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-cd-"));
+	const store = openCooldowns(root);
+	const at = new Date("2026-01-01T00:00:00Z");
+	const fiveHours = new Date("2026-01-01T05:00:00Z");
+
+	// One worker's exact usage limit, then a parallel worker's 5-minute server error.
+	await store.add("anthropic", fiveHours, "usage", { at, exact: true });
+	await store.add("anthropic", new Date("2026-01-01T00:05:00Z"), "server", { at });
+
+	let [held] = await store.active(at);
+	assert.equal(held.until, fiveHours.toISOString(), "the usage limit still stands");
+	assert.equal(held.kind, "usage");
+	assert.equal(held.exact, true);
+
+	await store.add("anthropic", new Date("2026-01-01T09:00:00Z"), "quota", { at });
+	[held] = await store.active(at);
+	assert.equal(held.until, "2026-01-01T09:00:00.000Z", "a later end replaces the record");
+	assert.equal(held.kind, "quota");
+	assert.equal((await store.active(at)).length, 1);
+});

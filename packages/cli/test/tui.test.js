@@ -84,6 +84,28 @@ test("dashboard: running shift shows ticket, shift, model, budget use and contex
 	assert.match(frame, /Log: logs\/orch\/11\/attempt-2\.jsonl\n {2}11:59:58 turn · 12345 tokens/);
 });
 
+test("dashboard: an advisor call's row reads advisor call next to the worker's row, never shift advice", () => {
+	const frame = renderDashboard({
+		...base,
+		tickets: [ticket("f", "01", "Build it", "claimed")],
+		run: {
+			pid: 1,
+			running: true,
+			live: true,
+			startedAt: "2026-10-01T11:56:00Z",
+			workers: [
+				{ ticket: { feature: "f", number: "01", title: "Build it" }, attempt: 1, shift: 2, model: "fake/m1", usage: { tokens: 10, costUsd: 0, turns: 1, contextPct: 0 } },
+				{ ticket: { feature: "f", number: "01", title: "Build it" }, attempt: "advice", shift: "advice", model: "adv/a1", tier: "premium", usage: { tokens: 5, costUsd: 0, turns: 1, contextPct: 0 } },
+			],
+			summary: { resolved: 0, needsInfo: 0 },
+		},
+	}).join("\n");
+
+	assert.match(frame, /f\/01 Build it · fake\/m1 · shift 2 · attempt 1 · 10 tokens/);
+	assert.match(frame, /f\/01 Build it · adv\/a1 · premium · advisor call · 5 tokens/);
+	assert.doesNotMatch(frame, /shift advice|attempt advice/);
+});
+
 test("dashboard: a parallel: 2 run state lists every worker (fixture from a real run)", async () => {
 	const root = await mkdtemp(join(tmpdir(), "sw-tui-par-"));
 	const fixture = JSON.parse(await readFile(parallelRunState, "utf8"));

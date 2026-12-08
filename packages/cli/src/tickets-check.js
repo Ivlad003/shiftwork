@@ -6,10 +6,14 @@ import { execIn } from "./exec.js";
 /** Statuses at or past ready-for-agent: once an agent may hold the ticket, it counts. */
 const READY_OR_LATER = new Set([READY, "claimed", "resolved"]);
 
-/** A `**Verify:**` line with something after the colon (core's field parser skips empty values, so read the line directly). */
-const VERIFY_LINE = /^[ \t]*(?:\*\*)?Verify:(?:\*\*)?[ \t]*(.*?)[ \t]*$/m;
-
 const pad = (number) => String(Number(number)).padStart(2, "0");
+
+/** The ticket's own arm lines (`parseTicket` keeps their raw value) and the values the arm reads, any case. */
+const ARM_LINES = [
+	["focus", "**Focus:**"],
+	["advisor", "**Advisor:**"],
+];
+const ARM_VALUES = /^(?:on|off|shadow)$/i;
 
 /**
  * Tracker root for `tickets check` when `--dir` is omitted.
@@ -61,30 +65,35 @@ export function parseExcept(except) {
  * also passes (`asked`): the plan asked instead of inventing a ticket. The
  * status alone is not enough — an agent can write it — so the ticket's
  * `## Comments` must end on a runner- or importer-written
- * `- Outcome: needs-info: …` line (a shift report, or the import's Shift 0).
+ * `- Outcome: needs-info: …` line (a shift report, or the import's Shift 0), with no
+ * later note after it: a question answered since belongs to an earlier round.
+ * With `skillGroups` (the config's), a counted ticket's `**Skills:**` line may name
+ * only those groups, its tokens separated by spaces: the runner would stop it at its
+ * first routing otherwise. Without `skillGroups` the line is not checked.
+ * A counted ticket's `**Focus:**` or `**Advisor:**` line must say on, off or shadow (any
+ * case): the runner ignores any other value, as if the line were absent.
  *
+ * @param {{ root?: string, feature?: string, min?: number, except?: string[], skillGroups?: Record<string, unknown> }} [options]
  * @returns {Promise<{ ok: boolean, problems: string[], ready: number }>} one
  * problem line per broken ticket (`<feature>/<NN>: no Verify line`) plus, when
  * too few tickets qualify, a count line naming the feature.
  */
-export async function checkFeatureTickets({ root = process.cwd(), feature, min = 1, except = ["01"] } = {}) {
+export async function checkFeatureTickets({ root = process.cwd(), feature, min = 1, except = ["01"], skillGroups } = {}) {
 	const exceptions = new Set(parseExcept(except));
 	const tickets = (await loadTickets(root)).filter((t) => t.feature === feature);
 	if (!tickets.length) {
 		return { ok: false, ready: 0, problems: [`${feature}: no tickets found in .scratch/${feature}/issues`] };
 	}
 
-	// Core's `parseTicket` skips an empty Verify value (the next line would be
-	// swallowed as the field), so the gate reads the line from the raw file.
-	const verifyLines = new Map(
-		await Promise.all(
-			tickets.map(async (t) => [t.number, Boolean(t.path && (await readFile(t.path, "utf8")).match(VERIFY_LINE)?.[1]?.trim())]),
-		),
-	);
+	// The gate asks what the runner will ask: the commands `parseTicket` reads from the
+	// ticket's own Verify line (an empty line, or one quoted under `## Comments`, is none).
+	const verifyLines = new Map(tickets.map((t) => [t.number, t.verify.length > 0]));
 
 	const numbers = new Set(tickets.map((t) => t.number));
 	const candidates = tickets.filter((t) => !exceptions.has(t.number));
 	const problems = [];
+	// Tickets whose Skills line the runner would refuse: an unknown group stops them at their first routing.
+	const badSkills = new Set();
 
 	for (const t of candidates) {
 		for (const blocker of t.blockedBy) {
@@ -95,6 +104,15 @@ export async function checkFeatureTickets({ root = process.cwd(), feature, min =
 		if (!READY_OR_LATER.has(t.status)) continue;
 		if (!t.checkboxes.length) problems.push(`${feature}/${t.number}: no acceptance checkboxes`);
 		if (!verifyLines.get(t.number)) problems.push(`${feature}/${t.number}: no Verify line`);
+		// The runner ignores any other value, as if the line were absent: say so before it does.
+		for (const [key, label] of ARM_LINES) {
+			if (t[key] !== undefined && !ARM_VALUES.test(t[key])) problems.push(`${feature}/${t.number}: ${label} must be on, off or shadow`);
+		}
+		if (skillGroups) {
+			const skills = skillsProblems(t.skills, skillGroups);
+			for (const problem of skills) problems.push(`${feature}/${t.number}: ${problem}`);
+			if (skills.length) badSkills.add(t.number);
+		}
 	}
 
 	// Blocker cycles deadlock a feature: check every ticket, excepted ones included.
@@ -103,8 +121,9 @@ export async function checkFeatureTickets({ root = process.cwd(), feature, min =
 	for (const cycle of cycles) problems.push(`${feature}: blocker cycle ${cycle.join(" → ")}`);
 	const onCycle = new Set([...selfBlocked, ...cycles.flat()]);
 
-	// A ticket whose blocker does not exist, or that sits on a cycle, can never be unblocked, so it does not count.
-	const workable = (t) => t.blockedBy.every((n) => numbers.has(n)) && !onCycle.has(t.number);
+	// A ticket whose blocker does not exist, or that sits on a cycle, can never be unblocked, so it does
+	// not count; nor does one whose Skills line the runner refuses.
+	const workable = (t) => t.blockedBy.every((n) => numbers.has(n)) && !onCycle.has(t.number) && !badSkills.has(t.number);
 	const ready = candidates.filter((t) => workable(t) && READY_OR_LATER.has(t.status) && t.checkboxes.length && verifyLines.get(t.number));
 	// The plan asked instead of inventing tickets: that is success when nothing
 	// implementation-ready was written. A ready ticket still has to pass the gate.
@@ -123,6 +142,29 @@ export async function checkFeatureTickets({ root = process.cwd(), feature, min =
 	}
 
 	return { ok: problems.length === 0, problems, ready: ready.length };
+}
+
+/**
+ * What the runner would refuse in a ticket's `**Skills:**` tokens (`parseTicket` splits the
+ * line on whitespace). As in the planner, `+g`, `-g` and a bare `g` all name the group `g`,
+ * which `skillGroups` must have. A comma is never a separator: `+core, -git` would name the
+ * group `core,`. So one problem per unknown group (the tokens split on commas, so a group is
+ * judged by its own name), then one if any token has a comma.
+ *
+ * @param {string[]} tokens
+ * @param {Record<string, unknown>} skillGroups
+ * @returns {string[]}
+ */
+function skillsProblems(tokens, skillGroups) {
+	const unknown = new Set();
+	for (const token of tokens.flatMap((t) => t.split(","))) {
+		if (token === "") continue;
+		const group = /^[+-]/.test(token) ? token.slice(1) : token;
+		if (!Object.hasOwn(skillGroups, group)) unknown.add(group);
+	}
+	const problems = [...unknown].map((group) => `unknown skill group "${group}"`);
+	if (tokens.some((token) => token.includes(","))) problems.push("separate Skills tokens with spaces, not commas");
+	return problems;
 }
 
 /**
@@ -165,13 +207,16 @@ export function blockerCycles(tickets) {
 }
 
 /**
- * Whether the runner (or the importer) recorded that this ticket asked: the last
- * `- Outcome:` line under `## Comments` is `- Outcome: needs-info…`. Only the runner
- * writes shift reports there; a status the agent flipped itself has no such line.
+ * Whether the runner (or the importer) recorded that this ticket asked: the newest note
+ * under `## Comments` (what follows the last `### ` heading) ends on `- Outcome: needs-info…`.
+ * Only the runner writes shift reports there; a status the agent flipped itself has no such
+ * line. A note after that report — a reply to the question, a handoff note of the next shift —
+ * makes it an earlier round's question, answered since: it says nothing about this round.
  */
 function recordedNeedsInfo(markdown) {
 	const comments = markdown.split(/^## /m).find((section) => section.startsWith("Comments"));
 	if (!comments) return false;
-	const outcomes = comments.split("\n").filter((line) => /^- Outcome: /.test(line));
+	const newest = comments.split(/^### /m).at(-1);
+	const outcomes = newest.split("\n").filter((line) => /^- Outcome: /.test(line));
 	return /^- Outcome: needs-info\b/.test(outcomes.at(-1) ?? "");
 }

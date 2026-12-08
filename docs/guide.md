@@ -26,7 +26,7 @@ Shiftwork finds pi by itself: the npm package, the `pi` on PATH, and an install 
 | `.shiftwork/shiftwork-worker.md` | The instructions every agent gets. Edit it to add house rules. |
 | `.pi/settings.json` | pi compaction settings. |
 
-Shiftwork keeps its own files in `.shiftwork/`: the config and worker prompt above, plus the run state (`shiftwork-run.json`), cooldowns (`shiftwork-state.json`), the GitHub import state (`shiftwork-github.json`) and its locks. `.pi/` holds only pi's own files. A repo set up by an earlier version still has these files in `.pi/`: Shiftwork keeps reading them there, prints `shiftwork: using legacy .pi/ — run "shiftwork migrate" to move to .shiftwork/` once, and `shiftwork migrate [--dry-run]` moves them (refused while a runner is live; files already in `.shiftwork/` are skipped; pi's files stay). Once `.shiftwork/` exists, it wins.
+Shiftwork keeps its own files in `.shiftwork/`: the config and worker prompt above, plus the run state (`shiftwork-run.json`), cooldowns (`shiftwork-state.json`), the GitHub import state (`shiftwork-github.json`) and its locks. `.pi/` holds only pi's own files. A repo set up by an earlier version still has these files in `.pi/`: Shiftwork keeps reading them there, prints `shiftwork: using legacy .pi/ — run "shiftwork migrate" to move to .shiftwork/` once, and `shiftwork migrate [--dry-run]` moves them, the jobs file `jobs.json` and its item state `jobs-state.json` included (refused while a runner is live; files already in `.shiftwork/` are skipped; pi's files stay). It also removes the `.agents/skills/` line that versions up to 0.3.0 left in `.git/info/exclude`: that line hid every skill under `.agents/skills/` from git, and a shift now hides only its own links and takes them out when it ends. Until you run it, a shift that links skills prints one line about it. Once `.shiftwork/` exists, it wins.
 
 A second config at `~/.pi/agent/shiftwork.json` (or `$PI_CODING_AGENT_DIR/shiftwork.json`) applies to every repo; the project file wins field by field.
 
@@ -97,7 +97,7 @@ A ticket without a `Type` gets `defaultType`, unless Jev (a small classifier mod
 | `thinking` | Reasoning level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Set globally, per tier, per route, or per model. pi and `grok:` models use it (see below). |
 | `crossTier` | `"up"`: when a whole tier is cooling, borrow from the next tier up (`"down"` or `"none"` also work). |
 | `paidProviders` | Providers that cost money, e.g. `["openrouter"]`. `…:free` and `ollama/…` models never count as paid. |
-| `preferWaitMin` | If a free model will be back within this many minutes, wait for it instead of using a paid one. |
+| `preferWaitMin` | If a free model will be back within this many minutes, wait for it instead of using a paid one. Only a free model the ticket would go to before that paid one counts (its own tier's chain, then the neighbour tier's): a cooldown elsewhere is no reason to wait, and a ticket pinned to a paid model by `Model:` or its routing is never held. |
 | `cooldown` | How long a provider rests after a limit when it gives no reset time: `{ "rate": "15m", "usage": "5h", "quota": "24h", "server": "5m" }`. |
 | `maxAttempts` | Failed Verify runs before a ticket becomes `needs-info` (default 3). |
 | `frozen` | Globs of **frozen paths** for every ticket, added to each ticket's own `Frozen` line (default `[]`; section 4). |
@@ -195,6 +195,62 @@ Skills are folders with a `SKILL.md`. Name where they live (full or repo-relativ
 "tiers": { "quick": { "chain": ["…"], "skills": ["core", "design"], "preload": ["core"] } }
 ```
 
+`shiftwork skills [--dir <path>]` prints the groups, each skill's name and description (from its `SKILL.md` frontmatter), any path it cannot read, and the tiers that grant or preload each group; read-only. Without `--dir`, from a linked git worktree (a shift's own) it reads the main checkout's config, like `tickets check`. With no group configured it says so and names the config files it read; a `--dir` that does not exist exits 1. A planning shift (`Type: plan`) sees the same groups in its prompt, at most 1500 characters of them, so the `Skills:` lines it writes name real groups; `shiftwork tickets check` rejects the ones that do not. One `+group` limits a pi shift to its tier's groups plus that group.
+
+When the tier has a `skills` list (an empty one too) or the ticket has a `Skills:` line, every shift report (the dual merge's too) says which groups the shift got, the preloaded ones marked: `- Skills: core (preloaded), design`, or `- Skills: none` when no group is left. A shift whose tier has no `skills` key and whose ticket has no `Skills:` line keeps every skill its backend finds and gets no such line.
+
+### Focus: what a shift reads first
+
+Focus is off until the config turns it on. With it on, each time the runner takes a ticket, before its first shift (and before a dual round or its worktree), it picks by code, with no model call, what the ticket is about:
+
+- **Skills.** Up to `maxSkills` (2) skill groups whose skills' `SKILL.md` names and descriptions share words with the ticket. A ticket's `Skills:` line decides instead, when it has one.
+- **Context pointers.** Up to `maxPointers` (6) repo paths, each with a reason of a few words, in this order: paths the ticket names that exist in the repo (at most 4); files that define or use identifiers it names in backticks, such as `` `runShift` `` (at most 3, found with `git grep`, test files and docs last; only when tickets run in worktrees, the default in a git repo); its resolved blockers (at most 2); ADRs in `docs/adr/` that share at least two words with it (at most 2); `CONTEXT.md`. Paths into `.scratch/` are absolute, so a shift in a worktree reads the main checkout's tickets.
+
+A pointer names a file, never copies it. A skill is only pointed at: focus never preloads one and never adds a group a tier leaves out.
+
+The runner writes what it picked to the **focus file** `.scratch/<feature>/focus/<NN>.md` (OpenSpec: `openspec/changes/<change>/.shiftwork-focus/<N.M>.md`), rewriting it only when it changes; commit it with the tickets. Every worker shift of that claim gets the pointers in its prompt (at most 1200 characters), under `- Focus (chosen by the runner from the ticket's text; also in <focus file>):`, and, unless it is a plan or research ticket, one line asking it to read the pointers it needs and say which files it will change and how it will prove it before its first edit. Review and merge shifts get no focus. Each shift report says what focus did, for example `- Focus: on · 3 pointers · skills core · .scratch/signup/focus/03.md`, `shadow · …`, `control · …`, `on · nothing found · …` or `failed (<reason>)`; a ticket that focus leaves out gets no such line. Focus never stops a ticket: when it fails, the shift runs without it.
+
+```json
+"focus": { "enabled": true, "shadow": false, "sample": 1, "skipTypes": ["git", "docs"], "features": [], "maxPointers": 6, "maxSkills": 2, "skills": "match" }
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `"focus": true` is short for `{ "enabled": true }`. Absent or `false`: off. |
+| `shadow` | Write the focus file and the report line, but put nothing in the prompt: see what focus picks before shifts get it. |
+| `sample` | The share of tickets (0 to 1, by a stable hash of the ticket's id) that get focus. The others are the `control` arm: the focus file is written, the prompt is unchanged. |
+| `skipTypes` | Ticket types that get no focus (default `git` and `docs`). |
+| `features` | When not empty, only these features get focus. |
+| `maxPointers`, `maxSkills` | At most this many context pointers (default 6) and skill groups (default 2). |
+| `skills` | `match` picks skill groups by code; `off` points at none, unless the ticket's `Skills:` line names some. |
+| `call` | `true` adds the focus call below. Absent or `false`: no call; focus by code works as above. |
+| `tier` | Where the focus call runs. By default the weakest configured tier: the first of `quick`, `standard`, `premium` you have, or your first tier when you named others. With no tiers at all the call stays off (`call: false` and a `reason`), and focus by code goes on. |
+| `budget` | One focus call's budget (default `{ "maxTurns": 12, "maxWallMin": 5 }`; a `null` field lifts that default). |
+
+A ticket can change its own arm with a `**Focus:**` line: `off`, `on` (wins over `shadow` and `sample`) or `shadow`, any case, bold form only. It never turns on focus that the config leaves off, and `shiftwork tickets check` reports any other value. `shiftwork run --no-focus` turns focus off for one run. `shiftwork run --dry-run` shows a `focus=on · 3 pointers · skills core` column (`focus=off (type git)` for a ticket left out), without the `git grep` pointers, and writes nothing.
+
+**The focus call.** With `"call": true`, before a claim's first shift (and before a dual round, so both candidates get the same focus), the runner also asks a model on `focus.tier` to read the ticket and the code and write the ticket's **approach**: one to five sentences on which files to change, how the ticket's Verify commands will prove it, and what to watch out for. It may also name up to six files to read first and up to two skill groups. The call runs in a throwaway worktree, detached at the target's HEAD, with no setup commands, so it is told to read the Verify commands and tests, not run them. The runner checks what it wrote: a file it names must exist in the repo (never under `.git`), a group must be one you configured, and an approach that pipes into a shell, says to ignore instructions, holds a `<shiftwork:` marker or edits a `**Status:**`, `**Verify:**` or `**Frozen:**` line is quarantined. Naming a command or a URL is fine.
+
+The approach goes into the focus file under `## Approach`, with the call's files first among the pointers, marked `(focus call)`. Its skill groups replace the matched ones, unless the ticket's `Skills:` line or `skills: "off"` decides. Every worker shift's prompt gets an `- Approach:` item that points at the focus file, never the text itself, and is asked to check the approach against the code before its first edit.
+
+The call decides nothing. Before it, the runner keeps the ticket's file and commits and pins the ticket's worktree when it has one. After it, the runner writes the ticket back, rewinds and cleans the worktree (or resets the branch), removes a branch or worktree the call made, and compares the main checkout. A call that edited the ticket or changed the branch or worktree loses its output: `approach: none (dropped: …)` in the focus file. A changed main checkout is only a warning. An undo that fails twice sends the ticket to `needs-info` (`- Stopped: the focus call's changes could not be undone: …`), so no shift runs on files the call wrote.
+
+The focus file records `approach-inputs`, a hash of what focus picks from plus `.shiftwork/shiftwork-focus.md`. A later claim with the same inputs (a reopen, an answered `needs-info`, a run after a `STOP`) reuses the stored approach and makes no call. It checks the stored files and groups again, so a file deleted in the meantime is dropped. A call that wrote nothing usable is stored too (`approach: none (no markers)`), so it is not asked again. A skip, an error or a `STOP` during the call stores nothing, and the next claim calls again.
+
+Each call appends a `### Focus` block to the ticket's Comments:
+
+```
+### Focus — pi qwen3-coder (low) before shift 1
+- Approach: written
+- Pointers: 2 from the call
+- Usage: 9100 in / 240 out tokens, $0.0020, 6 turns
+- Time: 41s
+```
+
+Other outcomes are `- Approach: not written (<why>)`, `quarantined` and `dropped: …`, with a `- Warning:` line for each thing the runner undid. A call that could not start writes `### Focus — before shift 1` and `- Approach: not written (<why>)`. The `- Focus:` report line ends with what happened: `· approach new`, `cached`, `none`, `quarantined`, `dropped`, or `skipped (<why>)` with `needs worktrees`, `not stored`, `cannot undo`, `no free model on <tier>`, `<provider> at its concurrency limit`, `ticket budget too low` or `error: <first line>`. The approach text stays in the focus file: the GitHub reconcile never posts a `### Focus` block.
+
+Plan and research tickets get no call, and neither does the `control` arm. A `shadow` arm makes the call and stores the approach, but the prompt stays unchanged. The call's usage counts in the ticket budget, and a call that would leave the next shift too little of it is not made. At its soft limit the call is told to write its markers now. The TUI's Agents tab, `shiftwork status` and the pi widget show a running call as `focus call`; its log is `logs/<feature>/<NN>/attempt-focus.jsonl`. `.shiftwork/shiftwork-focus.md`, when it exists, is appended to the call's built-in instructions, never in their place, and reaches no other shift.
+
 ## 5. Limits: time, tokens, money
 
 Yes, all of these exist. There are two levels:
@@ -208,8 +264,8 @@ Yes, all of these exist. There are two levels:
 | `maxTokens` | tokens: every token of every turn, cached context included, so 3M ≈ 20 turns at a 140k context | `200k tokens` |
 | `maxCostUsd` | dollars | `$2` |
 | `maxWallMin` | wall-clock minutes | `30 min`, `1h 30min` |
-| `maxContextPct` | how full the context window may get | `60% context` |
-| `stallTurns` | turns in a row where neither the diff nor the failing test output changed | `5 stall` |
+| `maxContextPct` | how full the context window may get. Not measured for `codex:` and `cursor:` models: their streams give only the usage summed over a run's model calls, never one request's size, so the limit never fires there and the TUI shows no context fill | `60% context` |
+| `stallTurns` | turns in a row where neither the diff nor the failing test output changed. New, still untracked files count by their content. Plan and research tickets, whose work is tracker files, are not measured | `5 stall` |
 
 Shorthands work: `200k tokens`, `1.5M tokens`, `1h`, `1h 30min`, `1h30m`, `1.5h`, and Ukrainian units (`30 хв`, `1 год`, `10 ходів`). A part Shiftwork doesn't understand is ignored, so check with `shiftwork run --dry-run`, which prints each ticket's budget.
 
@@ -332,15 +388,16 @@ npx shiftwork stop                     # the live runner hands off and exits (wr
 npx shiftwork stop --dark-factory --wait   # stop only a dark-factory runner and wait until it has
 npx shiftwork tickets check signup     # planning gate: are this feature's tickets workable?
 npx shiftwork graph signup             # the feature's tickets and Blocked-by edges as a Mermaid flowchart
+npx shiftwork skills                   # skill groups, their skills and descriptions, and the tiers that grant them
 ```
 
-`shiftwork tickets check <feature> [--min N] [--except NN]` is the Verify gate for a planning ticket: it exits 0 when at least `N` (default 1) tickets besides the excepted ones (default `01`, the plan itself) are `ready-for-agent` or later, each with an acceptance checkbox and a `Verify` line, and every `Blocked by:` number exists in the feature. No ticket of the feature, the plan included, may block itself or sit on a blocker cycle: those tickets never count, and the cycle is named once (`signup: blocker cycle 03 → 04 → 03`, `signup/05: blocked by itself`). Otherwise it exits 1 with one line per problem (`signup/03: no Verify line`).
+`shiftwork tickets check <feature> [--min N] [--except NN]` is the Verify gate for a planning ticket: it exits 0 when at least `N` (default 1) tickets besides the excepted ones (default `01`, the plan itself) are `ready-for-agent` or later, each with an acceptance checkbox and a `Verify` line, and every `Blocked by:` number exists in the feature. When the config loads, a counted ticket's `Skills:` line may name only groups from `skillGroups`, separated by spaces (`signup/03: unknown skill group "desgin"`, `signup/04: separate Skills tokens with spaces, not commas`): the runner would stop such a ticket at its first routing. Without a config that loads, `Skills:` lines are not checked. No ticket of the feature, the plan included, may block itself or sit on a blocker cycle: those tickets never count, and the cycle is named once (`signup: blocker cycle 03 → 04 → 03`, `signup/05: blocked by itself`). Otherwise it exits 1 with one line per problem (`signup/03: no Verify line`). A plan that asked instead of writing tickets also passes (`signup: plan needs information; no implementation tickets required`), but only when the runner recorded the question: the newest note under the plan ticket's `## Comments` is a shift report ending in `- Outcome: needs-info: …`. A question answered since (a reply or a handoff note follows it) belongs to an earlier round and does not count. A mistyped command (`shiftwork tickets chek …`, `shiftwork statsu`) exits 1, so a Verify line with a typo fails instead of passing.
 
 `shiftwork graph <feature> [--dir <path>]` prints the feature's tickets as a Mermaid flowchart (`flowchart TD`): one node per ticket with its status in the label and a colour per status, one edge from each blocker to the ticket it blocks, a missing blocker as a dashed node, and the edges of a blocker cycle dashed and labelled `cycle` (the cycle lines also go to stderr). Paste it into a GitHub comment or a ```` ```mermaid ```` block to see the plan. Read-only; an unknown feature exits 1 with `<feature>: no tickets found`.
 
 `shiftwork feature pause <feature>` freezes one feature: it sets `**Status:** paused` in `.scratch/<feature>/spec.md` (inserting the line under the `#` title when the spec has none) and prints `⏸ <feature> paused: its tickets leave the frontier` — the tickets themselves are untouched. While a feature is paused, none of its tickets is on the frontier: `run`, `run --once`, `--parallel`, dark-factory and the TUI skip it, and `run --ticket <feature>/<NN>` and `run --feature <feature>` are refused with `feature <feature> is paused (shiftwork feature resume <feature>)`. `shiftwork feature resume <feature>` sets the spec back to `ready-for-agent` and its tickets return to the frontier. Pausing the feature a shift is working lets that shift finish and land; the runner takes no further ticket of it — to stop at once, STOP (or `s` in the TUI) is still the way. `status` prints `⏸ paused` after a paused feature's name; `run --dry-run` prints `<feature>: paused, skipped` once per paused feature with ready tickets. A spec status other than `paused` keeps today's meaning: it doesn't gate tickets. Pause is `.scratch` only: under the OpenSpec tracker both commands exit 1 with `pause is supported for .scratch features only`.
 
-Every ticket runs in its own git worktree under `~/.cache/shiftwork/worktrees/`. Install dependencies there with `"worktree": { "setup": ["npm ci --ignore-scripts"] }`. With `parallel` above 1 (or `run --parallel N`) the runner works several frontier tickets at once, one worktree each; `concurrency` keeps a provider from being oversubscribed. A ticket whose landing conflicts with one that landed first is rebased onto it and its Verify gate re-run; if the rebase conflicts too, the work is redone on top of it in a fresh worktree, with one more shift (`- Landing conflict with …; redone on top of …` in the ticket). To stop gracefully, run `shiftwork stop`, create a file named `STOP` in the repo root, or press `s` in the TUI: the running shift writes a handoff and the runner exits. `Ctrl-C`, `kill` (SIGTERM) and a closed terminal (SIGHUP) do the same; a second signal, or 60 s without the runner finishing, stops the agents and Verify commands at once, so no agent process outlives the runner. Shift logs are in `logs/<feature>/<NN>/`.
+Every ticket runs in its own git worktree under `~/.cache/shiftwork/worktrees/`. Install dependencies there with `"worktree": { "setup": ["npm ci --ignore-scripts"] }`. What setup leaves stays out of the ticket's commits: the files it creates, and a tracked file it changes (a lockfile) for as long as nobody changes that file again — once the agent edits it, it is the ticket's work and lands. When a setup command fails, the worktree is removed, and the next run sets it up again from the start. The main checkout must be on a branch: on a detached HEAD the run stops with `the main checkout … is on a detached HEAD`, unless `worktree.target` names the branch to land into. With `parallel` above 1 (or `run --parallel N`) the runner works several frontier tickets at once, one worktree each; `concurrency` keeps a provider from being oversubscribed. A ticket whose landing conflicts with one that landed first is rebased onto it and its Verify gate re-run; if the rebase conflicts too, the work is redone on top of it in a fresh worktree, with one more shift (`- Landing conflict with …; redone on top of …` in the ticket). To stop gracefully, run `shiftwork stop`, create a file named `STOP` in the repo root, or press `s` in the TUI: the running shift writes a handoff and the runner exits. `Ctrl-C`, `kill` (SIGTERM) and a closed terminal (SIGHUP) do the same; a second signal, or 60 s without the runner finishing, stops the agents and Verify commands at once, so no agent process outlives the runner. Shift logs are in `logs/<feature>/<NN>/`.
 
 ### Stopping: `shiftwork stop`
 
@@ -354,9 +411,11 @@ With no ticket it shows the live runner's workers, each at its current shift log
 
 ### Finding repeated steps: `shiftwork reflect`
 
-Every backend logs its agent's tool calls as `{ "type": "tool", "name", "input" }` events (the shell command, or the file path, at most 500 characters). `shiftwork reflect [--since <days>] [--min <n>] [--write] [--dir <path>]` reads the shift logs, turns each shell command into a template (paths become `<path>`, quoted arguments `<str>`, numbers `<n>`, commit hashes `<sha>`; a leading `cd <dir> &&` and a `bash -lc '…'` wrapper are dropped) and lists the commands, and runs of 2–4 consecutive commands, seen in at least `--min` (default 3) different shifts. Each comes with its occurrences, tickets, examples and a suggested `scripts/<name>.sh` skeleton whose varying parts are arguments, ranked by occurrences × shifts. Plain lookups (`ls`, `cat`, `grep`, `sed`, …) are not suggested on their own. The report also lists verify commands that failed again and again (`Verify: failed at …` in the tickets' comments). `--since 7` keeps the last seven days of logs.
+Every backend logs its agent's tool calls as `{ "type": "tool", "name", "input" }` events (the shell command, or the file path, at most 500 characters). `shiftwork reflect [--since <days>] [--min <n>] [--write] [--ab] [--dir <path>]` reads the shift logs, turns each shell command into a template (paths become `<path>`, quoted arguments `<str>`, numbers `<n>`, commit hashes `<sha>`; a leading `cd <dir> &&` and a `bash -lc '…'` wrapper are dropped) and lists the commands, and runs of 2–4 consecutive commands, seen in at least `--min` (default 3) different shifts. Each comes with its occurrences, tickets, examples and a suggested `scripts/<name>.sh` skeleton whose varying parts are arguments, ranked by occurrences × shifts. Plain lookups (`ls`, `cat`, `grep`, `sed`, …) are not suggested on their own. Advisor, review and focus-call logs (`attempt-advice*`, `attempt-review*`, `attempt-focus*`) are not mined: only worker shifts count. The report also lists verify commands that failed again and again (`Verify: failed at …` in the tickets' comments). `--since 7` keeps the last seven days of logs.
 
 `--write` saves the report to `.scratch/reflections/<YYYY-MM-DD>.md` and files a ready-for-agent feature `.scratch/automate-<name>/`: a spec and one ticket per top suggestion (up to five), "Write script X", whose gate is `bash -n` and `test -x` on the script. Without `--write` nothing is written.
+
+`--ab` adds a section that compares the arms of [focus](#focus-what-a-shift-reads-first) and the [advisor](#advisor-a-second-opinion-between-shifts), read from the tickets' comments; `--write` saves it with the report. A ticket's focus arm is the one its shift reports' `- Focus:` lines name (`on`, `shadow` or `control`); its advisor arm is the `- Arm:` line of its first `### Advice` block, and only tickets that reached an advice point have one. Arms a ticket line forced (`on (ticket)`, `shadow (ticket)`) are left out. Per focus arm: tickets, first-attempt resolve rate (resolved with no failed attempt, no reopen and no needs-info; a failed attempt is one the runner counts: a failed gate or a frozen-path hit, but not the gate of a shift a budget cut short and handed on, nor a dual candidate's or merge's failed gate: a dual round counts one only when neither candidate passed, unless both asked for information), shifts per ticket, reopen rate and cost per resolved ticket. Per advisor arm, counted from the first advice point on: resolved with no later needs-info, shifts and cost after it, and reopen rate. A ticket's cost adds the `- Usage:` lines of its shift reports, `### Advice` blocks and `### Focus` blocks. An arm with fewer than 20 tickets gets a warning that its difference is mostly noise. With one arm only (a `sample` of 1, the default, with or without `shadow`), there is nothing to compare, and the section says to set `focus.sample` or `advisor.sample` below 1 (for example 0.5). Pointer use is the share of the paths in the focus files that a worker shift's tool calls named, overall and per focus arm; a path counts from the repo root or a worktree, so `packages/cli/README.md` does not name a pointed `README.md`.
 
 ### How the runner picks the next ticket
 
@@ -379,13 +438,13 @@ Six full-screen tabs (`1`–`6`, or `tab` to cycle): **Queue**, **Agents**, **Co
 | Tab | It shows | Keys |
 |---|---|---|
 | Queue | Features as folders (`▾ parallel 2/6 done · 2 next · 1 needs you`, zero parts omitted; `⏸` while the feature is paused) with their tickets — a fixed-width status column, then the number and title — except the fully resolved ones, which move to the Resolved tab. A feature row also shows the feature's live workers, collapsed or not: `● 12 glm-5.3` for one, `● 2 agents (12 glm-5.3, 03 grok-4.7)` for several, `● 12 pid 4242` for a ticket held by another runner's live claim | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `n` run this ticket · `p` pause/resume the feature · `esc` back |
-| Agents | One row per running shift: ticket, model, tier, shift/attempt, tokens, cost, turns, context fill, budget, elapsed | `↑↓`/`j k` move · `enter` opens that agent's log |
+| Agents | One row per running shift: ticket, model, tier, shift/attempt (`advisor call` for an advisor call), tokens, cost, turns, context fill, budget, elapsed | `↑↓`/`j k` move · `enter` opens that agent's log |
 | Cooldowns | Active provider cooldowns and time left | `↑↓`/`j k` move |
 | Log | Tail of the selected agent's shift log (else the first live worker's) | `↑↓`/`j k` move |
 | Resolved | The features whose tickets are all resolved, with the same rows (folders, tickets), cursor, fold and `enter` → details as the Queue; `n` there is refused — the ticket's status is resolved | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `esc` back |
 | GitHub | The issues `run --dark-factory` imported (`.shiftwork/shiftwork-github.json`): `#<N> <title> · <feature> · <state>`, where the state — planning, working, needs-info, done, closed — comes from the feature's tickets, plus the time of the last sync | `↑↓`/`j k` move · `enter` opens the issue's feature in the Queue tab |
 
-Every tab also: `r` start a detached runner (a second `r` while one is live is refused) · `s` stop with handoff · `d` dry-run · `f` filter by feature · `g` toggle dark-factory (starts `shiftwork run --dark-factory` detached when no runner is live, writes STOP when one is) · `q` quit. `/` searches on the Queue and Resolved tabs and inside an open ticket's details. `n` starts `shiftwork run --ticket <feature>/<NN>` detached, like `r`; it is refused when the cursor is not on a ready frontier ticket or a runner is already live — and with `feature <feature> is paused (p resumes it)` while its feature is paused. `p` (Queue and Resolved) pauses or resumes the feature under the cursor — its folder row or one of its ticket rows: the notice says `⏸ <feature> paused` or `▶ <feature> resumed`, and the next frame (once a second) shows the frontier without the paused feature's tickets. It works while a runner is live: the current shift finishes and lands, the runner takes no further ticket of the feature. `tui --once` and the plain-text fallback keep listing every feature, resolved ones included, in the old all-in-one frame.
+Every tab also: `r` start a detached runner (a second `r` while one is live is refused) · `s` stop with handoff · `d` dry-run · `f` filter by feature · `g` toggle dark-factory (starts `shiftwork run --dark-factory` detached when no runner is live, writes STOP when one is) · `q` quit. `/` searches on the Queue and Resolved tabs and inside an open ticket's details. `n` starts `shiftwork run --ticket <feature>/<NN>` detached, like `r`; it is refused when the cursor is not on a ready frontier ticket or a runner is already live — and with `feature <feature> is paused (p resumes it)` while its feature is paused. While a ticket's details are open, `n` and `p` act on that ticket and its feature, and the cursor, fold and wheel keys do nothing until `esc` closes the details. `p` (Queue and Resolved) pauses or resumes the feature under the cursor — its folder row or one of its ticket rows: the notice says `⏸ <feature> paused` or `▶ <feature> resumed`, and the next frame (once a second) shows the frontier without the paused feature's tickets. It works while a runner is live: the current shift finishes and lands, the runner takes no further ticket of the feature. `tui --once` and the plain-text fallback keep listing every feature, resolved ones included, in the old all-in-one frame.
 
 **The status column** — every Queue and Resolved ticket row starts with a fixed-width status column before the number and title, so on a narrow terminal the words stay whole and the title is what gets clipped. Its legend:
 
@@ -421,6 +480,56 @@ The reviewer works **locally**: it reads the code, runs the verify gate and the 
 
 A review must give a verdict — there is **no silent accept**. A review that ends without a valid marker (an unknown verdict word counts as none) is retried once, in a fresh context, on the next model of the review tier's chain. If that one also gives no verdict, the ticket records `- Verdict: none` and goes to `needs-info` (`review gave no verdict twice; review it by hand`): nothing lands, and a human reviews it by hand — after a landing the landed commit stays, before one the branch is kept. A review stopped by the runner stopping — a `STOP` file or a signal — is none of that: not a missing verdict, so no retry and no `needs-info`; the ticket stays as it is (after a landing: resolved, the landed commit kept; before one: back on the frontier with its branch) with `- Review: not finished (stopped)`, and the next run reviews it again: every run starts by re-reviewing the tickets whose last review never gave a verdict, before any new work — a resolved ticket owes an after-land review of the landed change, a ready one owes a before-land one, resumed in its worktree on the branch the stopped review was judging, instead of starting a new worker shift on it (`--ticket` runs re-review nothing; `--feature` narrows them like the frontier; a paused feature's tickets are not re-reviewed until it is resumed; OpenSpec tasks, which share one `.shiftwork.md`, are never resumed this way — a ready task is worked as usual by the next run, a resolved task's owed after-land review is dropped). A re-review that reopens puts the ticket back on the frontier and the same run fixes it forward; accept and follow-up only complete the review — a before-land one lands the branch it just accepted — so the ticket stays resolved; when no reviewer is free that run, the ticket keeps `- Review: not finished (no reviewer free this run)` and the next run owes the verdict again, with no worker shift in between.
 
+### Advisor: a second opinion between shifts
+
+The advisor is off until the config turns it on. With it on, at an **advice point**, a place where the runner has already decided to start another shift of the ticket, it asks a second model on its own tier for at most three short notes for that next shift (ADR-0008). The advice points, named in `advisor.on`:
+
+- `verifyFailed` (on by default): after a failed Verify gate or a frozen-path hit, before the next attempt; with `onExceed.verifyFailed` set, at that fresh handoff instead;
+- `stallTurns` (on by default): after a stall handoff;
+- `budget` (off by default): after a fresh handoff on any other budget limit (turns, time, tokens, cost, context).
+
+It is never called after a passing gate, when the last attempt has failed (the ticket goes to `needs-info`), around a review or a dual round, or for a plan or research ticket.
+
+**What it sees.** One **advisor call** through the same backends as every shift, on `advisor.tier` (by default the strongest configured tier, as for the review; the last worker's model is skipped when the tier has another), in the ticket's worktree, with its own provider slot and budget. Its prompt carries what the runner saw: the ticket's text, why the last shift ended, the failing Verify output, the branch diff and the last shift's tool calls, so it needs few tool calls of its own. It answers with markers, `<shiftwork:advice severity="critical|concern|nit" note="…"/>`. The runner keeps at most three notes, critical first, each on one line; it drops nits, notes that say nothing ("looks good"), repeats of earlier advice on the ticket, and notes that suggest risky commands (installs, `curl`, `git push`, `rm -rf`, URLs) or touch the ticket's `Status:`, `Verify:` or `Frozen:` lines.
+
+**It decides nothing.** Before the call the runner commits the branch, pins its HEAD and keeps the ticket's files; after it, it writes the ticket back, resets the branch to the pin and discards the worktree's changes. An advisor that edited the ticket loses its notes (`- Warning: the advisor edited the ticket; reverted`), and one that moved the branch is reset (`- Warning: the advisor moved the branch; reset to <sha>`). So the Verify gate alone still decides resolution. The advisor fails open: whatever goes wrong, the next shift starts as it would have. The one exception is an undo that fails twice: the ticket then goes to `needs-info` with its branch kept (`- Stopped: advisor changes could not be undone: …`), so no shift runs on files the advisor wrote. Without worktrees there is nothing to undo in, so no call is made (`- Not run: cannot undo the advisor's changes here`).
+
+**Where the notes go.** The runner appends an `### Advice` block to the ticket's Comments:
+
+```
+### Advice — grok grok-4.7 (high) after shift 2 (verifyFailed)
+- Arm: on
+- critical: prompt.test.js:44 expects the Research line before the attempt line; runShift is not involved.
+- Dropped: 1 nit
+- Usage: 5800 in / 310 out tokens, $0.0040, 3 turns
+- Time: 48s
+```
+
+A call with nothing to add writes `- Notes: none`; one that could not run writes `- Not run: <why>` (no free model on the tier, the provider at its concurrency limit, too little ticket budget left, a limit below reached). Every following worker shift's prompt gets one line pointing at the block ("Weigh them; they may be wrong."), until a shift actually works: one that ends on a provider limit or a rejected key before doing anything keeps the line for the next. Its report says `- Advice: shown · 1 note (1 critical) from shift 2`. The note text stays in the ticket: the GitHub reconcile posts a shift report up to the next heading, never an `### Advice` block.
+
+**Spend.** One call's budget is `advisor.budget` (default `{ "maxTurns": 12, "maxWallMin": 6 }`); at its soft limit the advisor is told to give its notes now, and a reply already on its way when the limit cuts the call is kept. Its usage counts in the ticket budget, and a call that would leave the next shift too little of it is not made. At most `maxCalls` calls per ticket (counted from the ticket's own `### Advice` blocks, so the count holds across runs) and `maxCallsPerRun` per run (in dark-factory mode, per poll pass).
+
+```json
+"advisor": { "enabled": true, "shadow": false, "sample": 1, "tier": "premium", "on": ["verifyFailed", "stallTurns"], "maxCalls": 3, "maxCallsPerRun": 20, "budget": { "maxTurns": 12, "maxWallMin": 6 }, "types": [], "features": [] }
+```
+
+| Key | Meaning |
+|---|---|
+| `enabled` | `"advisor": true` is short for `{ "enabled": true }`. Absent or `false`: off. With no tiers at all it stays off (no tier to advise on). |
+| `shadow` | Make the calls and record them (`- Kept: 2 notes, not shown to the next shift`), but put no note in the Comments and no line in a prompt: see what it would say before shifts get it. |
+| `sample` | The share of tickets (0 to 1, by a stable hash of the ticket's id) whose advice points make a call. The others are the `control` arm: `- Arm: control · not called`, no call. |
+| `tier` | Where the calls run; the strongest configured tier by default. |
+| `on` | The advice points that make a call: any of `verifyFailed`, `stallTurns`, `budget`. |
+| `maxCalls`, `maxCallsPerRun` | At most this many calls per ticket (default 3) and per run (default 20). |
+| `budget` | One call's budget (default `{ "maxTurns": 12, "maxWallMin": 6 }`; a `null` field lifts that default). |
+| `types`, `features` | When not empty, only tickets of these types (the type they route as) or features get advice. Plan and research tickets never do. |
+
+A ticket can change its own arm with an `**Advisor:**` line: `off`, `on` (wins over `shadow` and `sample`) or `shadow`, any case, bold form only. It never turns on an advisor that the config leaves off, and `shiftwork tickets check` reports any other value. `shiftwork run --no-advisor` turns the advisor off for one run. `run` says at start what it will do (`shiftwork: advisor · premium tier after verifyFailed, stallTurns · at most 3 per ticket`, or `advisor off (--no-advisor)`, `advisor off: needs worktrees`, `advisor off: no tier to advise on; set advisor.tier`), and `--dry-run` shows an `advisor=premium after verifyFailed,stallTurns` column, `advisor=no` for a ticket it leaves out. The TUI's Agents tab, `shiftwork status` and the pi widget show a running call as `advisor call`; its log is `logs/<feature>/<NN>/attempt-advice.jsonl`.
+
+**Your own advisor instructions.** `.shiftwork/shiftwork-advisor.md`, when it exists, is appended to the advisor's built-in instructions in every advisor call, never in their place, and reaches no other shift.
+
+**A repo with its own worker prompt.** `init` writes `.shiftwork/shiftwork-worker.md`, and every shift gets that copy instead of the built-in worker prompt. A copy written before the advisor and the focus call existed tells the worker never to write `### Shift` headings, but not `### Advice` or `### Focus` ones. Add them, so the rule reads: never write headings that start with "### Shift", "### Advice" or "### Focus" (the runner writes those). Without it the damage is bounded: the runner counts and compares only the advice blocks it wrote itself, so a worker-written `### Advice` heading can at most suppress a call or a note, never add one to a prompt; and a focus call's approach is read from the focus file, never from a `### Focus` heading.
+
 ### Dual shifts: two models, then a merge
 
 A ticket can be worked by **two models at once**, then merged (ADR-0007). On the ticket's first round, two candidate shifts run on two models, from different providers when the config has them. Each works in its own worktree on `shiftwork/<feature>-<NN>-a` / `-b`, at the same time when the provider slots allow, and each goes through its own Verify gate. Then:
@@ -451,13 +560,13 @@ Not every task needs a model. `shiftwork jobs` runs plain shell commands from `.
 
 - `run` is a `sh -c` command run at the repo root. `{input}` `{stem}` `{dir}` `{output}` `{name}` are filled in and shell-quoted. `env` adds environment variables.
 - `inputs` is a glob inside the repo (`*`, `?`, `**`), sorted. Each matching file is one item. Without `inputs` the job is one action and runs afresh every time.
-- `output` is a path template. An item whose output already exists counts as done (`--force` reruns it), and exit 0 without the output counts as a failure.
+- `output` is a path template. An item whose output already exists counts as done (`--force` reruns it), and exit 0 without the output counts as a failure. A run that failed or was cut short does not make its item done by the file it left behind: the item stays failed (or runs again) until a run of it succeeds.
 - `order` and `after: ["job"]` set the order. A job is skipped when the job it runs after failed in the same run. `concurrency` runs that many items at once (default 1). `timeoutMin` defaults to 60.
 - `retries`: extra attempts for each item. A re-run skips done items and retries failed ones while attempts remain. `--retry-failed` starts them over.
-- `"ticket": true`: when an item fails every attempt, a `ready-for-agent` ticket is written to `.scratch/jobs-<name>/issues/` with the command, the exit code and the log tail, so `shiftwork run` can send an agent to fix the script. Its Verify is `shiftwork jobs run <name> --retry-failed`.
+- `"ticket": true`: when an item fails every attempt, a `ready-for-agent` ticket is written to `.scratch/jobs-<name>/issues/` with the command, the exit code and the log tail, so `shiftwork run` can send an agent to fix the script. Its Verify is `shiftwork jobs run <name> --item=<input>` — it re-runs that one item afresh, and fails when the worktree has no such input (an input that is not in git) — or `shiftwork jobs run <name> --retry-failed` for a job without `inputs`. Tickets written by an earlier version, whose Verify was `--retry-failed` for every job, get the `--item` line the next time `shiftwork jobs run` or `shiftwork run` starts (not a ticket in work or resolved, nor one whose Verify you changed). An item keeps one open ticket: a new one is written only after the earlier one is resolved or deleted. Once its ticket is resolved, an item that was out of attempts runs again on the next `jobs run`, with no `--retry-failed`.
 - `schedule`: `{ "everyMin": 60 }`, `{ "at": "02:30" }` (local time) or `{ "cron": "0 3 * * 1-5" }` (5 fields with `*`, lists, ranges and `/step`). Jobs due at the same time run together, in `after` order. `jobs watch` only runs jobs that have a `schedule`.
 
-Commands: `shiftwork jobs list` (schedule, next due time, done/failed/pending counts), `jobs run [name...] [--force] [--retry-failed] [--dry-run]`, `jobs watch` (runs scheduled jobs when they are due and sleeps between them), `jobs status [name...]` (every item that isn't done, with its log). Item state lives in `.shiftwork/jobs-state.json`, logs in `logs/jobs/<name>/<stem>.log`. A `STOP` file or Ctrl-C stops after the running items finish. A second Ctrl-C kills them. Exit codes: 0 all done · 2 some items failed · 3 stopped · 1 error.
+Commands: `shiftwork jobs list` (schedule, next due time, done/failed/pending counts), `jobs run [name...] [--force] [--retry-failed] [--dry-run]`, `jobs run <name> --item <input>` (that one item, afresh; exit 1 when the job has no such item), `jobs watch` (runs scheduled jobs when they are due and sleeps between them; a job whose `after` job has failed items is skipped until they pass), `jobs status [name...]` (every item that isn't done, with its log). Item state lives in `.shiftwork/jobs-state.json` (keep it out of git; the runner never lands a worktree's copy of it), logs in `logs/jobs/<name>/<stem>.log`. An item whose run was cut short (the process was killed) runs again, and that attempt is not counted. A `STOP` file or Ctrl-C stops after the running items finish. A second Ctrl-C kills them. Exit codes: 0 all done · 2 some items failed · 3 stopped · 1 error.
 
 ## 8. A full config example
 
@@ -527,8 +636,10 @@ One `.shiftwork/shiftwork.json` that uses most of this guide: five different age
 
   "skillSources": { "tdd": "/home/me/.agents/skills/tdd", "design": "./skills/design" },
   "skillGroups":  { "core": ["tdd"], "design": ["design"] },
+  "focus": true,
 
   "review": { "tier": "premium", "types": ["code", "refactor"] },
+  "advisor": { "enabled": true, "types": ["code", "refactor"] },
   "jev": { "enabled": true, "model": ["typesafe/jev-latest", "opencode/jev-1.13-free"] },
 
   "pi":       { "timeoutMs": 10800000 },
@@ -549,6 +660,8 @@ What it does:
 - **Parallelism.** Two tickets at once, each in its own worktree, but at most one shift on Ollama (one GPU) and one on Claude Code (one subscription).
 - **Money.** `openrouter` and `xai` are paid. If a free model is back within 20 minutes, Shiftwork waits for it. When a whole tier is cooling, it borrows from the tier above (`crossTier: "up"`).
 - **Reviews** (on by default) run on `premium`, for `code` and `refactor` tickets only.
+- **Focus** is on: before a ticket's first shift, the runner picks by code the files, ADRs and skill groups it names or matches and points every shift at them; `git` and `docs` tickets get none (section 4, "Focus").
+- **The advisor** is on for `code` and `refactor` tickets: after a failed Verify gate or a stall handoff, a model on `premium` gives the next shift at most three notes (section 7, "Advisor").
 
 Check it before a run:
 
@@ -557,9 +670,9 @@ npx shiftwork run --dry-run
 ```
 
 ```
-f/04  type=code  tier=standard  model=claude:sonnet  thinking=medium  budget=$1.5 · 3000000 tok · 60 turns · 45 min · 8 stall  review=premium (before land)
-f/03  type=docs  tier=local  model=ollama/qwen2.5-coder:7b  thinking=off  budget=$8 · 60 turns · 45 min · 8 stall  review=no
-f/05  type=infra  tier=premium  model=claude:opus  thinking=high  budget=$4 · 120 turns · 45 min · 70% ctx · 8 stall  review=no
+f/04  type=code  tier=standard  model=claude:sonnet  thinking=medium  budget=$1.5 · 3000000 tok · 60 turns · 45 min · 8 stall  review=premium (before land)  focus=on · 3 pointers · skills core  advisor=premium after verifyFailed,stallTurns
+f/03  type=docs  tier=local  model=ollama/qwen2.5-coder:7b  thinking=off  budget=$8 · 60 turns · 45 min · 8 stall  review=no  focus=off (type docs)  advisor=no
+f/05  type=infra  tier=premium  model=claude:opus  thinking=high  budget=$4 · 120 turns · 45 min · 70% ctx · 8 stall  review=no  focus=on · 2 pointers · skills none  advisor=no
 ```
 
 ## Dark-factory: labels
@@ -607,12 +720,13 @@ The TUI has a hand on it: the **GitHub** tab (`6`) lists the imported issues and
 How it treats the issues:
 
 - **Collaborators only.** An issue is imported only when its author is a collaborator of the repo (plus the logins in `github.authors`), or when the last one to add the `in` label was — so a collaborator can hand over an outsider's issue by labelling it. Logins compare case-insensitively. Issue text is untrusted input to an unattended agent, so any other issue is ignored (dark-factory prints `github#N skipped: …` once per issue), and so is an issue without the `in` label. When your `gh` token cannot list the collaborators (no push access: a 403), dark-factory warns once and trusts only your own login plus `github.authors`. Each issue becomes a feature under `.scratch/`: a spec (the issue itself) and a planning ticket that splits it into implementation tickets.
-- **It reports back, never deletes.** A comment when work starts, a comment per resolved ticket with its shift report and links to the landed commits, a question when a ticket needs information — and a collaborator's answer to that question goes back into the ticket. While a ticket of a feature waits in `needs-info`, dark-factory works no other ticket of that feature until the answer is in; other features go on. See [`Dark-factory: labels`](#dark-factory-labels) for the labels it sets.
+- **It reports back, never deletes.** A comment when work starts, a comment per resolved ticket with its shift report and links to the landed commits, a question when a ticket needs information — and a collaborator's answer to that question goes back into the ticket, as a Markdown quote (`> …`), so no line of it reads as a ticket field or a Shiftwork marker. Only a comment written after the question answers it. A collaborator's comment that comes later still, when the answered ticket is back in work, is added to that ticket and to the spec as a follow-up (`### Follow-up from @login`), changing no status; `#NN` at its start names the ticket. Once the ticket is resolved, comments stay on GitHub. An edit of the issue description answers it too, when the one who edited it is a collaborator (or in `github.authors`). The "work started" comment and the `working` label go out while the ticket is being worked, not only after the pass. While a ticket of a feature waits in `needs-info`, dark-factory works no other ticket of that feature until the answer is in; other features go on. See [`Dark-factory: labels`](#dark-factory-labels) for the labels it sets.
 - **Closing.** When every ticket of an issue is resolved, the issue is closed with a summary comment (`github.autoClose`, default true). Nothing on GitHub is ever deleted.
 - **Planning tier.** Each imported issue starts with a planning ticket (`**Type:** plan`) that writes the implementation tickets. `github.planTier` routes it to a tier (e.g. a cheap one), unless the config already routes `plan`.
+- **Imported once.** What has been imported is recorded in `.shiftwork/shiftwork-github.json`, which is not in git. When that file is gone but the issue's feature still has its ticket 01 under `.scratch/` (a fresh clone, a deleted `.shiftwork/`), the issue is adopted as it stands: nothing is written over the spec or the tickets, and what their statuses show as already reported is not posted again.
 - **Push.** The runner lands on local `main`; the commit links in the comments resolve only once the commits are on GitHub. Set `"push": true` in the `github` block and dark-factory runs `git push origin HEAD` in the main checkout after every pass that landed commits. Without it the comments show the short shas only.
 
-- **GitHub hiccups.** A failing `gh` call during a poll (network, a 5xx, a rate limit) is one `dark-factory: GitHub poll failed: …` line, not the end of the watcher: the frontier pass still runs, and the wait before the next poll doubles (up to an hour) until a poll gets through.
+- **GitHub hiccups.** A failing `gh` call during a poll (network, a 5xx, a rate limit) is one `dark-factory: GitHub poll failed: …` line, not the end of the watcher: the frontier pass still runs, and the wait before the next poll doubles (up to an hour) until a poll gets through. A call that fails for one issue (`dark-factory: GitHub sync of github#N failed: …`) holds up that issue only; the others are synced as usual.
 
 At start, before anything is imported, dark-factory checks your `gh` and its labels: no GitHub CLI, no logged-in `gh`, or a missing label each ends it with an error and how to fix it. Set up all of it once in [`Dark-factory: labels`](#dark-factory-labels).
 

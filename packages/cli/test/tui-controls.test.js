@@ -604,6 +604,45 @@ test("reducer: enter opens the selected ticket's details; esc and backspace clos
 	assert.equal(press(idle, "enter", d).details, null); // enter on a feature row opens nothing
 });
 
+test("reducer: with a ticket's details open, n and p act on that ticket and the hidden cursor does not move", () => {
+	const d = frame(); // queue rows: demo folder, demo/01, demo/02, demo/03, other folder, other/01
+	const open = press(press(idle, "down", d), "enter", d); // details of demo/01, the cursor on row 1
+	assert.equal(open.details, "demo/01");
+
+	// The cursor, the fold and the wheel belong to the list, which is not on screen.
+	for (const key of ["down", "j", "up", "k", "left", "right"]) {
+		const next = press(open, key, d);
+		assert.equal(next.cursor.queue, 1, key);
+		assert.deepEqual(next.collapsed, [], key);
+		assert.equal(next.details, "demo/01", key);
+	}
+	assert.equal(reduceMouse(open, { type: "wheel", delta: 3 }, d).state.cursor.queue, 1);
+	assert.equal(press(open, "enter", d).details, "demo/01");
+
+	// A refresh put another row under the cursor (here: the cursor sits on other/01): the keys
+	// still act on the ticket whose details are shown.
+	const drifted = { ...open, cursor: { ...open.cursor, queue: 5 } };
+	const started = reduceKey(drifted, "n", d);
+	assert.deepEqual(started.effects, [{ type: "start-runner", feature: null, ticket: "demo/01" }]);
+	assert.deepEqual(reduceKey(drifted, "p", d).effects, [{ type: "toggle-pause", feature: "demo" }]);
+
+	// The reasons a ticket cannot start are its own, too.
+	const blocked = reduceKey({ ...drifted, details: "demo/02" }, "n", d);
+	assert.deepEqual(blocked.effects, []);
+	assert.match(blocked.state.notice, /demo\/02 is not on the frontier: blocked by 01/);
+
+	// The ticket left the tracker while its details were open: nothing starts, nothing pauses.
+	const gone = reduceKey({ ...drifted, details: "demo/09" }, "n", d);
+	assert.deepEqual(gone.effects, []);
+	assert.match(gone.state.notice, /demo\/09 is no longer in the tracker/);
+	assert.deepEqual(reduceKey({ ...drifted, details: "demo/09" }, "p", d).effects, []);
+
+	// Closing the details gives the keys back to the row under the cursor.
+	const closed = press(drifted, "esc", d);
+	assert.deepEqual(reduceKey(closed, "n", d).effects, [{ type: "start-runner", feature: null, ticket: "other/01" }]);
+	assert.equal(press(closed, "up", d).cursor.queue, 4);
+});
+
 test("reducer: enter on an Agents row selects that worker and switches to the Log tab", () => {
 	const d = frame();
 	d.run = { pid: 7, live: true, workers: [{ ticket: { feature: "demo", number: "02" }, model: "fake/m1" }] };

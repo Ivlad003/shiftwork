@@ -382,3 +382,230 @@ test("frozen: a list of globs, [] by default; anything else is refused", () => {
 		assert.throws(() => validateConfig({ model: "fake/m1", frozen }), /frozen: must be an array of globs/);
 	}
 });
+
+// Focus (focus-and-advisor ticket 06, design §3.9): absent stays absent; `true`/`false` are the
+// defaults with `enabled`; strict fields; validating a validated config gives the same block.
+
+test("focus: absent stays absent; true is the §3.9 defaults with enabled; unknown fields and bad values fail", () => {
+	const base = { model: "a/1" };
+	const defaults = { enabled: false, shadow: false, sample: 1, skipTypes: ["git", "docs"], features: [], maxPointers: 6, maxSkills: 2, skills: "match" };
+	assert.equal(Object.hasOwn(validateConfig(base), "focus"), false, "no block, no focus key");
+	assert.deepEqual(validateConfig({ ...base, focus: true }).focus, { ...defaults, enabled: true });
+	assert.deepEqual(validateConfig({ ...base, focus: false }).focus, defaults);
+	assert.deepEqual(validateConfig({ ...base, focus: { sample: 0.5, skills: "off" } }).focus, { ...defaults, sample: 0.5, skills: "off" });
+	const full = { enabled: true, shadow: true, sample: 0, skipTypes: [], features: ["f"], maxPointers: 0, maxSkills: 1, skills: "match" };
+	assert.deepEqual(validateConfig({ ...base, focus: full }).focus, full);
+	// Two validated configs never share the default arrays.
+	const one = validateConfig({ ...base, focus: true }).focus;
+	one.skipTypes.push("code");
+	assert.deepEqual(validateConfig({ ...base, focus: true }).focus.skipTypes, ["git", "docs"]);
+	for (const [focus, error] of [
+		[{ nosuch: 1 }, /focus\.nosuch: unknown focus field/],
+		[{ callTier: "quick" }, /focus\.callTier: unknown focus field/],
+		["yes", /focus: must be an object, true or false/],
+		[null, /focus: must be an object, true or false/],
+		[{ enabled: "yes" }, /focus\.enabled: must be true or false/],
+		[{ shadow: 1 }, /focus\.shadow: must be true or false/],
+		[{ sample: 1.5 }, /focus\.sample: must be a number from 0 to 1/],
+		[{ sample: "half" }, /focus\.sample: must be a number from 0 to 1/],
+		[{ skipTypes: "docs" }, /focus\.skipTypes: must be an array of ticket types/],
+		[{ features: [""] }, /focus\.features: must be an array of feature names/],
+		[{ maxPointers: -1 }, /focus\.maxPointers: must be a non-negative integer/],
+		[{ maxSkills: 1.5 }, /focus\.maxSkills: must be a non-negative integer/],
+		[{ skills: "classify" }, /focus\.skills: must be one of match, off/],
+	]) {
+		assert.throws(() => validateConfig({ ...base, focus }), error);
+	}
+});
+
+test("focus: validating a validated config gives the same object, for true, false and a partial block", () => {
+	const base = { model: "a/1", tiers: { standard: { chain: ["a/1"] } } };
+	for (const focus of [true, false, { sample: 0.5 }]) {
+		const x = { ...base, focus };
+		assert.deepEqual(validateConfig(validateConfig(x)), validateConfig(x), JSON.stringify(focus));
+		assert.deepEqual(validateConfig(validateConfig(validateConfig(x))).focus, validateConfig(x).focus);
+	}
+	const none = validateConfig(base);
+	assert.equal(Object.hasOwn(validateConfig(none), "focus"), false);
+});
+
+// The focus call (focus-and-advisor ticket 19, design §3.14): `call`, `tier` and `budget`, filled as
+// `checkReview` fills its own, and the no-tier reason that round-trips.
+
+test("focus call: true gains no key; call on fills the weakest tier and the budget; no tiers keep code focus with the reason", () => {
+	const ladder = { model: "a/1", tiers: { quick: { chain: ["a/1"] }, standard: { chain: ["a/1"] }, premium: { chain: ["a/2"] } } };
+	const defaults = { enabled: true, shadow: false, sample: 1, skipTypes: ["git", "docs"], features: [], maxPointers: 6, maxSkills: 2, skills: "match" };
+	// `focus: true` validates to the same object as before ticket 19: no call, tier or budget key.
+	assert.deepEqual(validateConfig({ ...ladder, focus: true }).focus, defaults);
+	assert.deepEqual(Object.keys(validateConfig({ ...ladder, focus: true }).focus).sort(), Object.keys(defaults).sort());
+	assert.deepEqual(validateConfig({ ...ladder, focus: { enabled: true, call: true } }).focus, {
+		...defaults,
+		call: true,
+		tier: "quick",
+		budget: { maxTurns: 12, maxWallMin: 5 },
+	});
+	// Every tier on the ladder: its first present one. Otherwise the first declared tier.
+	assert.equal(validateConfig({ model: "a/1", tiers: { premium: { chain: ["a/2"] }, standard: { chain: ["a/1"] } }, focus: { enabled: true, call: true } }).focus.tier, "standard");
+	assert.equal(validateConfig({ model: "a/1", tiers: { cheap: { chain: ["a/1"] }, premium: { chain: ["a/2"] } }, focus: { enabled: true, call: true } }).focus.tier, "cheap");
+	// An explicit tier wins; the budget over its default, a null field lifting it.
+	assert.deepEqual(validateConfig({ ...ladder, focus: { enabled: true, call: true, tier: "premium", budget: { maxTurns: 4, maxWallMin: null, maxCostUsd: 0.1 } } }).focus, {
+		...defaults,
+		call: true,
+		tier: "premium",
+		budget: { maxTurns: 4, maxWallMin: null, maxCostUsd: 0.1 },
+	});
+	// Not `enabled && call`: no budget, and the tier left as given.
+	assert.deepEqual(validateConfig({ ...ladder, focus: { enabled: false, call: true, budget: { maxTurns: 4 } } }).focus, { ...defaults, enabled: false, call: true });
+	assert.deepEqual(validateConfig({ ...ladder, focus: { enabled: true, call: false, tier: "standard", budget: { maxTurns: 4 } } }).focus, { ...defaults, call: false, tier: "standard" });
+	// No tiers: the call is off with its reason, and code focus stays on.
+	assert.deepEqual(validateConfig({ model: "a/1", focus: { enabled: true, call: true } }).focus, {
+		...defaults,
+		call: false,
+		reason: "no tier for the focus call; set focus.tier",
+	});
+});
+
+test("focus call: validating a validated config gives the same object, the reason and a null budget lift included; unknown fields still fail", () => {
+	const ladder = { model: "a/1", tiers: { cheap: { chain: ["a/1"] }, premium: { chain: ["a/2"] } } };
+	const reason = "no tier for the focus call; set focus.tier";
+	for (const x of [
+		{ ...ladder, focus: true },
+		{ ...ladder, focus: { enabled: true, call: true } },
+		{ ...ladder, focus: { enabled: true, call: true, budget: { maxWallMin: null } } },
+		{ ...ladder, focus: { enabled: false, call: true, tier: "premium" } },
+		{ model: "a/1", focus: { enabled: true, call: true } },
+	]) {
+		assert.deepEqual(validateConfig(validateConfig(x)), validateConfig(x), JSON.stringify(x.focus));
+	}
+	assert.equal(validateConfig({ ...ladder, focus: { enabled: true, call: true, budget: { maxWallMin: null } } }).focus.budget.maxWallMin, null);
+	// The reason holds only with no tier: copied next to tiers, or with the call on, it is dropped.
+	assert.equal(validateConfig({ model: "a/1", focus: { enabled: true, call: false, reason } }).focus.reason, reason);
+	assert.equal(Object.hasOwn(validateConfig({ ...ladder, focus: { enabled: true, call: false, reason } }).focus, "reason"), false);
+	const on = validateConfig({ ...ladder, focus: { enabled: true, call: true, reason } }).focus;
+	assert.equal(Object.hasOwn(on, "reason"), false);
+	assert.equal(on.tier, "cheap");
+	for (const [focus, error] of [
+		[{ reason: "hi" }, /focus\.reason: unknown focus field/],
+		[{ reason: "no tier to advise on; set advisor.tier" }, /focus\.reason: unknown focus field/],
+		[{ call: "yes" }, /focus\.call: must be true or false/],
+		[{ call: true, tier: "quick" }, /focus\.tier: unknown tier "quick"/],
+		[{ enabled: true, call: true, budget: "x" }, /focus\.budget: must be an object/],
+		[{ enabled: true, call: true, budget: { maxTurns: -1 } }, /focus\.budget\.maxTurns: must be a non-negative finite number/],
+		[{ enabled: true, call: true, budget: { turns: 1 } }, /focus\.budget\.turns: unknown budget field/],
+		[{ callTier: "cheap" }, /focus\.callTier: unknown focus field/],
+	]) {
+		assert.throws(() => validateConfig({ ...ladder, focus }), error, JSON.stringify(focus));
+	}
+});
+
+// Advisor (focus-and-advisor ticket 09, design §4.9): absent stays absent; `true` is every default
+// with the strongest configured tier; strict fields; the no-tier reason round-trips as review's does.
+
+test("advisor: true is enabled on the strongest tier with the §4.9 defaults; false carries no tier or budget; absent stays absent", () => {
+	const ladder = { model: "a/1", tiers: { quick: { chain: ["a/1"] }, standard: { chain: ["a/1"] }, premium: { chain: ["a/2"] } } };
+	const defaults = { shadow: false, sample: 1, on: ["verifyFailed", "stallTurns"], maxCalls: 3, maxCallsPerRun: 20, types: [], features: [] };
+	assert.equal(Object.hasOwn(validateConfig(ladder), "advisor"), false, "no block, no advisor key");
+	assert.deepEqual(validateConfig({ ...ladder, advisor: true }).advisor, {
+		...defaults,
+		enabled: true,
+		tier: "premium",
+		budget: { maxTurns: 12, maxWallMin: 6 },
+	});
+	assert.deepEqual(validateConfig({ ...ladder, advisor: false }).advisor, { ...defaults, enabled: false });
+	assert.deepEqual(validateConfig({ ...ladder, advisor: { enabled: false, budget: { maxTurns: 4 } } }).advisor, { ...defaults, enabled: false });
+	// The strongest of what is configured, else the first declared tier, as the review's; an explicit tier wins.
+	assert.equal(validateConfig({ model: "a/1", tiers: { quick: { chain: ["a/1"] }, standard: { chain: ["a/1"] } }, advisor: true }).advisor.tier, "standard");
+	assert.equal(validateConfig({ model: "a/1", tiers: { local: { chain: ["a/1"] }, other: { chain: ["a/1"] } }, advisor: true }).advisor.tier, "local");
+	assert.equal(validateConfig({ ...ladder, advisor: { enabled: true, tier: "quick" } }).advisor.tier, "quick");
+	// The review still picks the strongest tier through the shared helper.
+	assert.equal(validateConfig(ladder).review.tier, "premium");
+	// No tiers at all: off, with the reason.
+	assert.deepEqual(validateConfig({ model: "a/1", advisor: true }).advisor, {
+		...defaults,
+		enabled: false,
+		reason: "no tier to advise on; set advisor.tier",
+	});
+	// The budget over its default; a null field lifts it and stays null.
+	assert.deepEqual(validateConfig({ ...ladder, advisor: { enabled: true, budget: { maxTurns: 20, maxWallMin: null, maxCostUsd: 0.5 } } }).advisor.budget, {
+		maxTurns: 20,
+		maxWallMin: null,
+		maxCostUsd: 0.5,
+	});
+	const full = { enabled: true, shadow: true, sample: 0.5, tier: "standard", on: ["budget"], maxCalls: 1, maxCallsPerRun: 0, types: ["code"], features: ["f"] };
+	assert.deepEqual(validateConfig({ ...ladder, advisor: full }).advisor, { ...full, budget: { maxTurns: 12, maxWallMin: 6 } });
+	// Two validated configs never share the default arrays.
+	validateConfig({ ...ladder, advisor: true }).advisor.on.push("budget");
+	assert.deepEqual(validateConfig({ ...ladder, advisor: true }).advisor.on, ["verifyFailed", "stallTurns"]);
+	// `on` is a subset: a repeated advice point is kept once, in the order first given.
+	assert.deepEqual(validateConfig({ ...ladder, advisor: { enabled: true, on: ["budget", "verifyFailed", "budget", "verifyFailed"] } }).advisor.on, ["budget", "verifyFailed"]);
+});
+
+test("advisor: the no-tier reason holds only while there is no tier; copied next to tiers it is dropped", () => {
+	const ladder = { model: "a/1", tiers: { standard: { chain: ["a/1"] }, premium: { chain: ["a/2"] } } };
+	const reason = "no tier to advise on; set advisor.tier";
+	const on = validateConfig({ ...ladder, advisor: { enabled: true, reason } }).advisor;
+	assert.equal(on.enabled, true);
+	assert.equal(on.tier, "premium");
+	assert.equal(Object.hasOwn(on, "reason"), false);
+	assert.deepEqual(validateConfig({ ...ladder, advisor: on }).advisor, on);
+	const off = validateConfig({ ...ladder, advisor: { enabled: false, reason } }).advisor;
+	assert.equal(Object.hasOwn(off, "reason"), false);
+	assert.equal(validateConfig({ ...ladder, advisor: { enabled: true, tier: "standard", reason } }).advisor.reason, undefined);
+	// With no tiers the reason stays, written or carried over.
+	assert.equal(validateConfig({ model: "a/1", advisor: { enabled: false, reason } }).advisor.reason, reason);
+	assert.equal(validateConfig({ model: "a/1", advisor: { enabled: true, reason } }).advisor.reason, reason);
+});
+
+test("advisor: unknown fields, a trigger outside verifyFailed | stallTurns | budget, any other reason and bad values fail with their paths", () => {
+	const base = { model: "a/1", tiers: { premium: { chain: ["a/1"] } } };
+	for (const [advisor, error] of [
+		[{ on: ["always"] }, /advisor\.on\[0\]: unknown advice point "always"; expected one of verifyFailed, stallTurns, budget/],
+		[{ on: ["verifyFailed", "live"] }, /advisor\.on\[1\]: unknown advice point "live"/],
+		[{ on: "verifyFailed" }, /advisor\.on: must be a list of advice points/],
+		[{ nosuch: 1 }, /advisor\.nosuch: unknown advisor field/],
+		[{ live: { every: 4 } }, /advisor\.live: unknown advisor field/],
+		[{ reason: "hi" }, /advisor\.reason: unknown advisor field/],
+		[{ reason: "no tier to review on; set review.tier" }, /advisor\.reason: unknown advisor field/],
+		["yes", /advisor: must be an object, true or false/],
+		[null, /advisor: must be an object, true or false/],
+		[{ enabled: "yes" }, /advisor\.enabled: must be true or false/],
+		[{ shadow: 1 }, /advisor\.shadow: must be true or false/],
+		// advisorArm samples by ticket (`advisor:<feature>/<NN>`): every advice point of a ticket has its arm.
+		[{ sample: -0.1 }, /advisor\.sample: must be a number from 0 to 1 \(the share of tickets outside the control arm\)/],
+		[{ tier: "quick" }, /advisor\.tier: unknown tier "quick"/],
+		[{ maxCalls: -1 }, /advisor\.maxCalls: must be a non-negative integer/],
+		[{ maxCallsPerRun: 2.5 }, /advisor\.maxCallsPerRun: must be a non-negative integer/],
+		[{ budget: "x" }, /advisor\.budget: must be an object/],
+		[{ budget: { maxTurns: -1 } }, /advisor\.budget\.maxTurns: must be a non-negative finite number/],
+		[{ budget: { turns: 3 } }, /advisor\.budget\.turns: unknown budget field/],
+		[{ types: "code" }, /advisor\.types: must be an array of ticket types/],
+		[{ features: [""] }, /advisor\.features: must be an array of feature names/],
+	]) {
+		assert.throws(() => validateConfig({ ...base, advisor }), error, JSON.stringify(advisor));
+	}
+});
+
+test("advisor: validating a validated config gives the same object, for true, false, true with no tiers and a null budget lift", () => {
+	const tiers = { model: "a/1", tiers: { standard: { chain: ["a/1"] }, premium: { chain: ["a/2"] } } };
+	for (const [base, advisor] of [
+		[tiers, true],
+		[tiers, false],
+		[{ model: "a/1" }, true],
+		[tiers, { budget: { maxWallMin: null } }],
+		[tiers, { enabled: true, budget: { maxWallMin: null } }],
+		[tiers, { enabled: true, reason: "no tier to advise on; set advisor.tier" }],
+		[tiers, { enabled: true, on: ["stallTurns", "stallTurns", "budget"] }],
+	]) {
+		const x = { ...base, advisor };
+		assert.deepEqual(validateConfig(validateConfig(x)), validateConfig(x), JSON.stringify(x));
+		assert.deepEqual(validateConfig(validateConfig(validateConfig(x))).advisor, validateConfig(x).advisor);
+	}
+	// No tiers: off with its reason both times.
+	const noTier = validateConfig(validateConfig({ model: "a/1", advisor: true })).advisor;
+	assert.equal(noTier.enabled, false);
+	assert.equal(noTier.reason, "no tier to advise on; set advisor.tier");
+	// The null lift survives the second pass instead of coming back as the 6-minute default.
+	assert.deepEqual(validateConfig(validateConfig({ ...tiers, advisor: { enabled: true, budget: { maxWallMin: null } } })).advisor.budget, { maxTurns: 12, maxWallMin: null });
+	const none = validateConfig(tiers);
+	assert.equal(Object.hasOwn(validateConfig(none), "advisor"), false);
+});

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { classifyError } from "shiftwork-core";
-import { runAgent, spawnAgent } from "./spawn-agent.js";
+import { exitError, runAgent, spawnAgent } from "./spawn-agent.js";
 
 /**
  * Cursor CLI backend: `cursor-agent -p --output-format stream-json --model <m> --force --trust
@@ -49,7 +49,8 @@ export function createCursorBackend(options = {}) {
 
 		async startShift({ cwd, route, prompt, systemPrompt }) {
 			if (!(await isOnPath(command, options.env))) {
-				return unavailableShift(`${command}: command not found`);
+				// The runner knows a missing CLI by the backend's own command name, so a custom path follows it.
+				return unavailableShift(command === "cursor-agent" ? "cursor-agent: command not found" : `cursor-agent: command not found (${command})`);
 			}
 			if (!(await isAuthenticated(command, options.env))) {
 				return unavailableShift(`${command} backend not available: not logged in (run \`cursor-agent login\`)`);
@@ -90,6 +91,7 @@ export function createCursorBackend(options = {}) {
 			const timeoutMs = options.timeoutMs ?? SAFETY_TIMEOUT_MS;
 			const map = createCursorMapper();
 			let ended = false;
+			let streamError = null;
 
 			const cleanup = async () => {
 				await rm(dir, { recursive: true, force: true });
@@ -117,6 +119,7 @@ export function createCursorBackend(options = {}) {
 					if (!event) return;
 					for (const mapped of map(event)) {
 						if (mapped.type === "end") ended = true;
+						if (mapped.type === "error") streamError = mapped.message;
 						queue.push(mapped);
 					}
 				},
@@ -125,7 +128,7 @@ export function createCursorBackend(options = {}) {
 					if (stopping) return;
 					let message = timedOut
 						? `cursor-agent timed out after ${Math.round(timeoutMs / 60_000)} min (safety timeout)`
-						: code !== 0 ? agent.stderrTail().trim() || `cursor-agent exited with code ${code}` : undefined;
+						: code !== 0 ? exitError(streamError, agent.stderrTail().trim() || `cursor-agent exited with code ${code}`) : undefined;
 					// An auth failure means the backend is unavailable (like a missing binary), not cooling.
 					if (message && AUTH_ERROR.test(`${agent.stderrTail()}\n${agent.stdoutTail()}`)) {
 						message = `${command} backend not available: ${message}`;
@@ -177,7 +180,9 @@ function parseJsonLine(line) {
  *   { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }. The pending turn carries it.
  *
  * Turns stream as messages arrive: each assistant event closes the previous message's turn, and
- * the final turn (closed by `result`) carries the run's whole usage.
+ * the final turn (closed by `result`) carries the run's whole usage. That usage is summed over
+ * every model call, and no single request's size is in the stream: no `context` event is
+ * emitted, because the sum would read as a context many times its window (unknown beats wrong).
  */
 export function createCursorMapper() {
 	let model;
@@ -223,11 +228,6 @@ export function createCursorMapper() {
 		}
 		if (event.type === "result") {
 			const out = flushPending(event.usage);
-			const usage = event.usage;
-			if (usage) {
-				const input = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-				out.push({ type: "context", tokens: input });
-			}
 			if (typeof event.total_cost_usd === "number") out.push({ type: "cost", costUsd: event.total_cost_usd });
 			if (event.is_error) out.push({ type: "error", message: String(event.result ?? event.subtype ?? "cursor-agent error") });
 			out.push({ type: "end", stopReason: event.is_error ? "error" : "stop" });
@@ -274,7 +274,8 @@ async function isAuthenticated(command, env) {
 
 async function isOnPath(command, env) {
 	try {
-		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
+		// The command is an argument, not shell text: a path with a space stays one word.
+		execFileSync("sh", ["-c", 'command -v "$1"', "sh", command], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
 		return true;
 	} catch {
 		return false;

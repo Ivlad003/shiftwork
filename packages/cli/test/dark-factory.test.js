@@ -517,3 +517,84 @@ test("a skipped issue is printed once per process, not on every poll", async () 
 	assert.equal(skipped.length, 1, out.join("\n"));
 	assert.match(skipped[0], /not a collaborator/);
 });
+
+test("one issue whose sync fails is one log line and a longer wait; the other issues are still synced", async () => {
+	const root = await makeRoot();
+	const issues = [7, 8].map((number) => ({ number, title: `Issue ${number}`, body: "Do it.", author: "octocat", labels: [LABELS[0]], url: `https://github.com/owner/name/issues/${number}` }));
+	const { github, calls } = stubGitHub({ issues });
+	const comment = github.comment;
+	github.comment = async (n, body) => {
+		if (n === 7) throw new Error("gh: HTTP 410: This issue was moved\n(https://api.github.com/repos/owner/name/issues/7)");
+		return comment(n, body);
+	};
+	// The pass resolves a ticket of each issue; the sync after it reports them.
+	const runFrontierImpl = async () => {
+		await writeResolvedTicket(root, "gh-7-issue-7");
+		await writeResolvedTicket(root, "gh-8-issue-8");
+		return { resolved: [], needsInfo: [], reopened: [] };
+	};
+	const { out, log, err } = lines();
+	const waits = [];
+
+	const code = await darkFactoryRun({
+		root,
+		config: { ...config(), github: { ...config().github, pollMin: 1 } },
+		tracker: openTracker(root),
+		github,
+		exec: okExec,
+		runFrontier: runFrontierImpl,
+		shiftLog: () => {},
+		sleep: async (ms) => waits.push(ms) === 1,
+		log,
+		err,
+	});
+
+	assert.equal(code, 3);
+	const failed = out.filter((line) => /^dark-factory: GitHub sync of github#7 failed: gh: HTTP 410: This issue was moved/.test(line));
+	assert.equal(failed.length, 1, out.join("\n"));
+	assert.ok(!failed[0].includes("\n"), "one line");
+	assert.ok(out.includes("github#8: comment: ticket 02 resolved"), out.join("\n"));
+	assert.ok(calls.some((c) => c.op === "comment" && c.n === 8), "issue 8 got its comment");
+	assert.deepEqual(waits, [120_000], "a failed issue backs the next poll off like any failed gh call");
+});
+
+test("a ticket claimed during the pass is reported while the pass runs: the working label and Work started", async () => {
+	const root = await makeRoot();
+	const { github, calls } = stubGitHub();
+	const feature = "gh-8-fix-the-thing";
+	let duringPass;
+	// A pass that claims the ticket, logs its first shift events, then resolves it.
+	const runFrontierImpl = async ({ log: shiftLog }) => {
+		const path = await writeResolvedTicket(root, feature, "claimed");
+		const ticket = { feature, number: "02" };
+		shiftLog({ ticket, attempt: 1, event: { type: "turn" } });
+		shiftLog({ ticket, attempt: 1, event: { type: "text", text: "Working." } });
+		// The runner goes on with the shift; the small sync runs beside it.
+		for (let i = 0; i < 200 && !calls.some((c) => c.op === "comment"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+		duringPass = calls.filter((c) => ["addLabels", "comment"].includes(c.op)).map((c) => (c.op === "comment" ? c.body.split("\n")[0] : c.list.join()));
+		await writeFile(path, (await readFile(path, "utf8")).replace("**Status:** claimed", "**Status:** resolved"));
+		return { resolved: [], needsInfo: [], reopened: [] };
+	};
+	const { out, log, err } = lines();
+	const shiftEvents = [];
+
+	const code = await darkFactoryRun({
+		root,
+		config: config(),
+		tracker: openTracker(root),
+		github,
+		exec: okExec,
+		runFrontier: runFrontierImpl,
+		shiftLog: (entry) => shiftEvents.push(entry.event.type),
+		once: true,
+		log,
+		err,
+	});
+
+	assert.equal(code, 0);
+	assert.deepEqual(duringPass, ["shiftwork:working", "**Work started** — ticket 02: Fix the thing"]);
+	assert.deepEqual(shiftEvents, ["turn", "text"], "the shift log still gets every event");
+	assert.equal(calls.filter((c) => c.op === "comment" && /Work started/.test(c.body)).length, 1, "one sync per ticket, not one per event");
+	assert.ok(out.includes("github#8: comment: work started on ticket 02"), out.join("\n"));
+	assert.ok(out.includes("github#8: comment: ticket 02 resolved"), "the sync after the pass reports the rest");
+});

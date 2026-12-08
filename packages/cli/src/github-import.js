@@ -1,6 +1,9 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { shiftworkPath } from "shiftwork-core";
+import { loadTickets, RESOLVED, shiftworkPath } from "shiftwork-core";
+
+import { issueSection } from "./github-body.js";
+import { postKey } from "./github-post.js";
 
 /**
  * Import collaborators' GitHub issues into `.scratch/` (spec: github-watch).
@@ -73,10 +76,16 @@ export function loginSet(logins) {
  * `.shiftwork/shiftwork-github.json` are left alone; the rest are not imported and
  * not recorded.
  *
+ * An issue whose feature `.scratch/gh-<N>-…/` already has its ticket 01, with no state entry
+ * (the state file is not in git: a fresh clone, a deleted `.shiftwork/`), is adopted, never
+ * written again: its spec, its tickets and their history stay as they are, and the entry records
+ * what must not be posted twice (`existing: true` in `imported`). The state is saved after
+ * every issue, so a poll that fails halfway imports nothing twice.
+ *
  * Plan-ticket routing (`routing.plan` from `github.planTier`) is applied by
  * `validateConfig`, not here.
  *
- * @returns {Promise<{ imported: { number, title, url, author, feature }[], skipped: { number, login }[] }>}
+ * @returns {Promise<{ imported: { number, title, url, author, feature, existing?: true }[], skipped: { number, login }[] }>}
  */
 export async function importIssues({ root, github, config, now }) {
 	const githubConfig = config?.github ?? {};
@@ -96,24 +105,65 @@ export async function importIssues({ root, github, config, now }) {
 			continue;
 		}
 
-		const feature = `gh-${issue.number}-${slugifyTitle(issue.title)}`;
-		await writeFeature(root, feature, issue);
 		const importedAt = new Date(typeof now === "function" ? now() : (now ?? new Date())).toISOString();
-		state.issues[String(issue.number)] = {
-			number: issue.number,
-			feature,
-			title: issue.title,
-			importedAt,
-			lastCommentId: null,
-			ownComments: [],
-			posted: [],
-			bodySeen: String(issue.body ?? "").trim(),
-		};
-		imported.push({ number: issue.number, title: issue.title, url: issue.url, author: issue.author, feature });
+		const existing = await existingFeature(root, issue.number);
+		const feature = existing ?? `gh-${issue.number}-${slugifyTitle(issue.title)}`;
+		if (existing) {
+			state.issues[String(issue.number)] = {
+				number: issue.number,
+				feature,
+				title: issue.title,
+				importedAt,
+				lastCommentId: null,
+				// The next sync counts every comment the issue has by then as seen (its `commentsSeen`
+				// migration), and records the description as it stands (no `bodySeen` yet): what was
+				// said before the adoption answers no question asked after it.
+				commentsSeen: 0,
+				ownComments: [],
+				posted: await alreadyPosted(root, feature),
+			};
+		} else {
+			await writeFeature(root, feature, issue);
+			state.issues[String(issue.number)] = {
+				number: issue.number,
+				feature,
+				title: issue.title,
+				importedAt,
+				lastCommentId: null,
+				ownComments: [],
+				posted: [],
+				bodySeen: String(issue.body ?? "").trim(),
+			};
+		}
+		await writeIssueState(root, state);
+		imported.push({ number: issue.number, title: issue.title, url: issue.url, author: issue.author, feature, ...(existing ? { existing: true } : {}) });
 	}
 
-	if (imported.length) await writeIssueState(root, state);
 	return { imported, skipped };
+}
+
+/** The feature an earlier import of issue `number` left under `.scratch/`: `gh-<N>-<slug>` (the
+ * slug of the title as it was then) holding a ticket 01 — the plan ticket an import writes, and
+ * the file a second import would overwrite. Undefined when there is none. */
+async function existingFeature(root, number) {
+	const scratch = join(root, ".scratch");
+	const names = await readdir(scratch).catch(() => []);
+	for (const name of names.filter((n) => n === `gh-${number}` || n.startsWith(`gh-${number}-`)).sort()) {
+		const tickets = await readdir(join(scratch, name, "issues")).catch(() => []);
+		if (tickets.some((file) => file.endsWith(".md") && Number(file.match(/^(\d+)-/)?.[1]) === 1)) return name;
+	}
+	return undefined;
+}
+
+/** The `posted` keys of an adopted feature: what a sync must not post again. A resolved ticket
+ * was started and reported; a feature with every ticket resolved was summarized and closed —
+ * an issue that is open all the same was reopened by a human, and stays theirs. */
+async function alreadyPosted(root, feature) {
+	const tickets = (await loadTickets(root)).filter((t) => t.feature === feature && t.number);
+	const posted = [];
+	for (const t of tickets.filter((t) => t.status === RESOLVED)) posted.push(postKey("started", t.number), postKey("resolved", t.number));
+	if (tickets.length && tickets.every((t) => t.status === RESOLVED)) posted.push(postKey("summary"), postKey("done"), postKey("done-label"));
+	return posted;
 }
 
 /** Write the feature's `spec.md` (the issue) and `issues/01-plan.md` (the planning ticket). */
@@ -138,10 +188,7 @@ function formatSpec(issue) {
 		`Source: github#${issue.number} ${issue.url ?? ""}`.trimEnd(),
 		`Author: ${issue.author ?? ""}`.trimEnd(),
 		"",
-		"## Issue",
-		"",
-		String(issue.body ?? "").trim(),
-		"",
+		issueSection(issue.body),
 	].join("\n");
 }
 
@@ -162,6 +209,7 @@ function formatPlanTicket(feature, issue) {
 		"- [ ] Investigate the repo: `CONTEXT.md`, `docs/adr/` and the code the issue touches",
 		`- [ ] When the issue needs reading before coding (an unfamiliar API, an external repo or doc, unclear existing code), write a \`**Type:** research\` ticket \`02\` first: it investigates and writes its findings (sources, facts, decisions, open questions) to \`.scratch/${feature}/research.md\`, changes no product code, and its Verify is \`test -s .scratch/${feature}/research.md\`; list it in each implementation ticket's \`**Blocked by:**\`; otherwise skip it and tick this box`,
 		`- [ ] Write the implementation tickets \`02…\` (\`03…\` after a research ticket) under \`.scratch/${feature}/issues/\`, following the \`shiftwork\` skill's ticket format — one ticket or several, as the issue needs, each \`ready-for-agent\` with acceptance checkboxes and \`**Verify:**\` commands`,
+		"- [ ] Give a ticket a `**Skills:**` line only when it needs a skill group, naming only groups that `shiftwork skills` lists, separated by spaces (`+group -group`, never commas); a `+group` limits a pi shift to its tier's groups plus that group; without such a need leave the line out and tick this box",
 		"- [ ] When the issue is unclear, write no implementation ticket and end with `<shiftwork:needs-info reason=\"…\"/>`; that is success, and a failing verify gate is not a reason to invent a ticket",
 		...(empty
 			? ["", "## Comments", "", "### Shift 0 — import", "- Outcome: needs-info: The issue has no description. What should Shiftwork build?"]

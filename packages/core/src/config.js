@@ -131,6 +131,10 @@ export function validateConfig(input) {
 	if (config.defaultTier !== undefined && !tiers[config.defaultTier]) fail("defaultTier", `unknown tier "${config.defaultTier}"`);
 	config.review = checkReview(config.review, "review", tiers);
 	config.dual = checkDual(config.dual, "dual", tiers);
+	// Absent stays absent (no `focus` key at all): focus is off, and DEFAULTS never fills it in.
+	if (config.focus !== undefined) config.focus = checkFocus(config.focus, "focus", tiers);
+	// The same for the advisor: absent means off, and DEFAULTS never fills it in.
+	if (config.advisor !== undefined) config.advisor = checkAdvisor(config.advisor, "advisor", tiers);
 	config.github = checkGitHub(config.github, "github", tiers);
 	// `github.planTier` routes plan tickets unless the config already routes `plan`.
 	// Done here, not in the importer, so every validated config carries it before a runner sees it.
@@ -320,6 +324,13 @@ const STRONGEST_TIER_ORDER = [...TIER_ORDER].reverse();
 /** Why reviews stay off when there is no tier to review on. */
 export const REVIEW_NO_TIER_REASON = "no tier to review on; set review.tier";
 
+/** The strongest configured tier (the conventional ladder's highest present), else the first
+ * declared one; undefined with no tiers. The review's and the advisor's default tier. */
+function strongestTier(tiers) {
+	const names = Object.keys(tiers ?? {});
+	return STRONGEST_TIER_ORDER.find((name) => names.includes(name)) ?? names[0];
+}
+
 function checkReview(value, path, tiers) {
 	// `review: false` opts out entirely; `true` is every default. Anything else must be the object form.
 	if (value === false) value = { enabled: false };
@@ -344,8 +355,7 @@ function checkReview(value, path, tiers) {
 	if (out.tier !== undefined && !tiers[out.tier]) fail(`${path}.tier`, `unknown tier "${out.tier}"`);
 	// No explicit tier: review on the strongest configured tier, else the first declared one.
 	if (out.enabled && out.tier === undefined) {
-		const names = Object.keys(tiers);
-		const tier = STRONGEST_TIER_ORDER.find((name) => names.includes(name)) ?? names[0];
+		const tier = strongestTier(tiers);
 		// No tiers at all: nothing to review on, so reviews stay off with the reason.
 		if (tier === undefined) {
 			out.enabled = false;
@@ -411,6 +421,176 @@ function checkDual(value, path, tiers) {
 	}
 	if (out.mergeTier !== undefined && !tiers[out.mergeTier]) fail(`${path}.mergeTier`, `unknown tier ${JSON.stringify(out.mergeTier)}`);
 	checkBudget(out.budget, `${path}.budget`);
+	return out;
+}
+
+// `reason` is an output of checkFocus only (why the focus call is off with no tier), never an operator field.
+const FOCUS_FIELDS = ["enabled", "shadow", "sample", "skipTypes", "features", "maxPointers", "maxSkills", "skills", "call", "tier", "budget"];
+const FOCUS_SKILLS = ["match", "off"];
+
+/** Why the focus call stays off when there is no tier to make it on (design §3.14). */
+export const FOCUS_NO_TIER_REASON = "no tier for the focus call; set focus.tier";
+
+/** One focus call's budget when `focus.budget` does not say (design §3.14). */
+export const DEFAULT_FOCUS_BUDGET = { maxTurns: 12, maxWallMin: 5 };
+
+/** The focus call's default tier (design §3.14): the first `TIER_ORDER` tier present when every
+ * configured tier is on that ladder, else the first declared one; undefined with no tiers. */
+function weakestTier(tiers) {
+	const names = Object.keys(tiers ?? {});
+	if (names.length === 0) return undefined;
+	return names.every((name) => TIER_ORDER.includes(name)) ? TIER_ORDER.find((name) => names.includes(name)) : names[0];
+}
+
+/** The `focus` block's defaults, as `focus: true` fills them in (with `enabled: true`). A fresh
+ * object each time: the validated block's arrays are never shared between configs. */
+function focusDefaults() {
+	return { enabled: false, shadow: false, sample: 1, skipTypes: ["git", "docs"], features: [], maxPointers: 6, maxSkills: 2, skills: "match" };
+}
+
+/**
+ * `focus` (design §3.9): the skill groups and context pointers the runner picks for each ticket
+ * it takes. `true`/`false` are `{ enabled }`; absent stays absent (off). Strict fields, every one
+ * filled with its default: each output field is an operator field, so re-validating a validated
+ * config (`run` does) gives the same block.
+ *
+ * The focus call (design §3.14) adds three fields, filled as `checkReview` fills its own:
+ * - `call` is copied only when given; absent reads as off, so `focus: true` gains no key.
+ * - `tier` (default: `weakestTier`) and `budget` (over `DEFAULT_FOCUS_BUDGET`; a `null` field lifts
+ *   its default and stays `null`) are filled only when `enabled && call`. Otherwise `budget` is
+ *   deleted and `tier` is left as given.
+ * - With `call: true` and no tiers the call goes off (`call: false`) with `reason`, and `enabled`
+ *   is unchanged, so code focus keeps working. A second validation accepts that reason as this
+ *   function's own output; any other `reason` is an unknown field, and that one is dropped
+ *   wherever a tier exists or the call is on.
+ */
+function checkFocus(value, path, tiers = {}) {
+	if (value === true || value === false) value = { enabled: value };
+	if (!isPlainObject(value)) fail(path, "must be an object, true or false");
+	for (const key of Object.keys(value)) {
+		if (key === "reason") {
+			if (value.reason !== FOCUS_NO_TIER_REASON) fail(`${path}.reason`, `unknown focus field; expected one of ${FOCUS_FIELDS.join(", ")}`);
+		} else if (!FOCUS_FIELDS.includes(key)) {
+			fail(`${path}.${key}`, `unknown focus field; expected one of ${FOCUS_FIELDS.join(", ")}`);
+		}
+	}
+	const out = { ...focusDefaults(), ...stripUndefined(value) };
+	if (typeof out.enabled !== "boolean") fail(`${path}.enabled`, "must be true or false");
+	if (typeof out.shadow !== "boolean") fail(`${path}.shadow`, "must be true or false");
+	if (typeof out.sample !== "number" || !Number.isFinite(out.sample) || out.sample < 0 || out.sample > 1) {
+		fail(`${path}.sample`, "must be a number from 0 to 1 (the share of tickets outside the control arm)");
+	}
+	if (!(Array.isArray(out.skipTypes) && out.skipTypes.every((t) => typeof t === "string" && t.length > 0))) {
+		fail(`${path}.skipTypes`, "must be an array of ticket types");
+	}
+	if (!(Array.isArray(out.features) && out.features.every((f) => typeof f === "string" && f.length > 0))) {
+		fail(`${path}.features`, "must be an array of feature names");
+	}
+	for (const key of ["maxPointers", "maxSkills"]) {
+		if (!Number.isInteger(out[key]) || out[key] < 0) fail(`${path}.${key}`, "must be a non-negative integer");
+	}
+	if (!FOCUS_SKILLS.includes(out.skills)) fail(`${path}.skills`, `must be one of ${FOCUS_SKILLS.join(", ")}`);
+	if (out.call !== undefined && typeof out.call !== "boolean") fail(`${path}.call`, "must be true or false");
+	if (out.tier !== undefined && !tiers[out.tier]) fail(`${path}.tier`, `unknown tier "${out.tier}"`);
+	const weakest = weakestTier(tiers);
+	if (out.enabled && out.call === true && out.tier === undefined) {
+		// No tiers at all: nothing to make the call on, so the call stays off with the reason.
+		if (weakest === undefined) {
+			out.call = false;
+			out.reason = FOCUS_NO_TIER_REASON;
+		} else {
+			out.tier = weakest;
+		}
+	}
+	// The reason holds only while it is true: the call off, with no tier to make it on.
+	if (out.call === true || weakest !== undefined) delete out.reason;
+	checkBudget(value.budget, `${path}.budget`);
+	if (out.enabled && out.call === true) out.budget = { ...DEFAULT_FOCUS_BUDGET, ...(value.budget ?? {}) };
+	else delete out.budget;
+	out.skipTypes = [...out.skipTypes];
+	out.features = [...out.features];
+	return out;
+}
+
+// `reason` is an output of checkAdvisor only (why the advisor is off with no tier), never an operator field.
+const ADVISOR_FIELDS = ["enabled", "shadow", "sample", "tier", "on", "maxCalls", "maxCallsPerRun", "budget", "types", "features"];
+/** The advice points the advisor may be called at (design §4.1): `adviceTrigger` maps a handoff kind to one. */
+const ADVICE_TRIGGERS = ["verifyFailed", "stallTurns", "budget"];
+
+/** Why the advisor stays off when there is no tier to advise on. */
+export const ADVISOR_NO_TIER_REASON = "no tier to advise on; set advisor.tier";
+
+/** One advisor call's budget when `advisor.budget` does not say (design §4.8). */
+export const DEFAULT_ADVISOR_BUDGET = { maxTurns: 12, maxWallMin: 6 };
+
+/** The `advisor` block's defaults, as `advisor: true` fills them in (with `enabled: true`, a tier
+ * and the budget). A fresh object each time: the validated block's arrays are never shared. */
+function advisorDefaults() {
+	return { enabled: false, shadow: false, sample: 1, on: ["verifyFailed", "stallTurns"], maxCalls: 3, maxCallsPerRun: 20, types: [], features: [] };
+}
+
+/**
+ * `advisor` (design §4.9): a second model the runner asks at an advice point for at most three
+ * advice notes. `true`/`false` are `{ enabled }`; absent stays absent (off). Strict fields.
+ *
+ * - `tier` defaults to the strongest configured tier, as the review's does; with no tiers at all
+ *   the advisor stays off with `reason`, which a second validation accepts as this function's own
+ *   output (`run` validates the validated config again). Any other `reason` is an unknown field,
+ *   and that one is dropped wherever a tier exists.
+ * - `on` is a subset of `ADVICE_TRIGGERS`: a repeated entry is kept once, in first-seen order.
+ * - `budget` is filled over `DEFAULT_ADVISOR_BUDGET` only while the advisor is enabled, and a
+ *   `null` field lifts its default and stays `null`, as `reviewBudget` does.
+ */
+function checkAdvisor(value, path, tiers) {
+	if (value === true || value === false) value = { enabled: value };
+	if (!isPlainObject(value)) fail(path, "must be an object, true or false");
+	for (const key of Object.keys(value)) {
+		if (key === "reason") {
+			if (value.reason !== ADVISOR_NO_TIER_REASON) fail(`${path}.reason`, `unknown advisor field; expected one of ${ADVISOR_FIELDS.join(", ")}`);
+		} else if (!ADVISOR_FIELDS.includes(key)) {
+			fail(`${path}.${key}`, `unknown advisor field; expected one of ${ADVISOR_FIELDS.join(", ")}`);
+		}
+	}
+	const out = { ...advisorDefaults(), ...stripUndefined(value) };
+	if (typeof out.enabled !== "boolean") fail(`${path}.enabled`, "must be true or false");
+	if (typeof out.shadow !== "boolean") fail(`${path}.shadow`, "must be true or false");
+	if (typeof out.sample !== "number" || !Number.isFinite(out.sample) || out.sample < 0 || out.sample > 1) {
+		fail(`${path}.sample`, "must be a number from 0 to 1 (the share of tickets outside the control arm)");
+	}
+	if (!Array.isArray(out.on)) fail(`${path}.on`, `must be a list of advice points (${ADVICE_TRIGGERS.join(", ")})`);
+	out.on.forEach((trigger, i) => {
+		if (!ADVICE_TRIGGERS.includes(trigger)) fail(`${path}.on[${i}]`, `unknown advice point ${JSON.stringify(trigger)}; expected one of ${ADVICE_TRIGGERS.join(", ")}`);
+	});
+	for (const key of ["maxCalls", "maxCallsPerRun"]) {
+		if (!Number.isInteger(out[key]) || out[key] < 0) fail(`${path}.${key}`, "must be a non-negative integer");
+	}
+	if (!(Array.isArray(out.types) && out.types.every((t) => typeof t === "string" && t.length > 0))) {
+		fail(`${path}.types`, "must be an array of ticket types");
+	}
+	if (!(Array.isArray(out.features) && out.features.every((f) => typeof f === "string" && f.length > 0))) {
+		fail(`${path}.features`, "must be an array of feature names");
+	}
+	if (out.tier !== undefined && !tiers[out.tier]) fail(`${path}.tier`, `unknown tier "${out.tier}"`);
+	const strongest = strongestTier(tiers);
+	if (out.enabled && out.tier === undefined) {
+		// No tiers at all: nothing to advise on, so the advisor stays off with the reason.
+		if (strongest === undefined) {
+			out.enabled = false;
+			out.reason = ADVISOR_NO_TIER_REASON;
+		} else {
+			out.tier = strongest;
+		}
+	}
+	// The reason holds only while it is true: off, with no tier to advise on. A copied reason next to
+	// tiers (or `enabled: true`) is dropped, so the output never says off and on at once.
+	if (out.enabled || strongest !== undefined) delete out.reason;
+	checkBudget(value.budget, `${path}.budget`);
+	if (out.enabled) out.budget = { ...DEFAULT_ADVISOR_BUDGET, ...(value.budget ?? {}) };
+	else delete out.budget;
+	// A subset: a repeated advice point counts once, in the order first given.
+	out.on = [...new Set(out.on)];
+	out.types = [...out.types];
+	out.features = [...out.features];
 	return out;
 }
 

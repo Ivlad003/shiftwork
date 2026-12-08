@@ -53,6 +53,20 @@ const cases = [
 	["model not found", , null],
 	["syntax error in tool call", , null],
 	["", , null],
+	// A status code is its own number, never digits inside another one, a path or a line reference.
+	["prompt is too long: 215000 tokens > 200000 maximum", , null],
+	["timeout of 15000ms exceeded", , null],
+	["request req_01H4291XYZ failed: connection reset", , null],
+	["ENOENT: no such file or directory, open '/tmp/build-5031/out.js'", , null],
+	["tool call failed at src/app.js:429", , null],
+	["TypeError: x is not a function\n    at run (node:internal/main:503:14)", , null],
+	["claude exited with code 1: Error: Cannot find module './billing/invoice.js'", , null],
+	["2026-01-01T00:00:00.502Z connection closed", , null],
+	// …and still a limit in the shapes providers send it.
+	['{"status":429,"message":"slow down"}', , "rate"],
+	["upstream returned (503)", , "server"],
+	["Error 500.", , "server"],
+	["Your credit balance is too low. Go to Plans & Billing to add credits.", , "quota"],
 ];
 
 for (const [message, headers, kind] of cases) {

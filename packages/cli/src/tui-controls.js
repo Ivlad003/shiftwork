@@ -223,6 +223,8 @@ function normalize(state, dashboard) {
  * { type: "quit" }. A second `r` while a runner is live is refused with a notice
  * (spec story 28); `n` is refused the same way, and when the selected row is not a ready
  * frontier ticket — or belongs to a paused feature (`feature <f> is paused (p resumes it)`).
+ * While a ticket's details are open on the Queue or the Resolved tab the list is not on screen:
+ * `n` and `p` act on that ticket (its feature), and the cursor keys, the fold keys and the wheel do nothing.
  * `p` toggles pause on the feature under the Queue or Resolved cursor — the folder's or the
  * ticket's — even while a runner is live: a live shift finishes and lands, the runner just
  * takes no further ticket of the feature. `g` toggles dark-factory: it starts `run --dark-factory` detached when no
@@ -355,6 +357,7 @@ export function reduceMouse(state, action, dashboard = {}) {
 		}
 		case "wheel": {
 			const norm = normalize(state, dashboard);
+			if (detailsCoverList(norm)) return { state: norm, effects: [] }; // the list is not on screen
 			const rows = tabRows(norm.tab, dashboard, norm);
 			if (!rows.length) return { state: norm, effects: [] };
 			const delta = Number(action.delta) || 0;
@@ -389,9 +392,33 @@ export function mouseAction(event, layout) {
 	return row ? { type: "click", row: row.index } : null;
 }
 
+/**
+ * Whether open details cover the tab's list: on the Queue and the Resolved tab the body is then
+ * the details, not the rows. The cursor is out of sight there, so the keys that move it or fold
+ * its feature do nothing, and the keys that act on "this" ticket (`n`, `p`) act on the one shown.
+ */
+function detailsCoverList(view) {
+	return Boolean(view.details) && (view.tab === "queue" || view.tab === "resolved");
+}
+
+/**
+ * The row `n` and `p` act on: the ticket whose details are open — what the operator is looking
+ * at — else the row under the tab's cursor. Under open details the cursor row is not on screen,
+ * and a refresh can put another ticket under it. Undefined when there is no such row (an empty
+ * list, or details of a ticket that has left the tracker).
+ */
+function actedRow(norm, dashboard) {
+	if (!detailsCoverList(norm)) return folderRows(norm.tab, dashboard, norm)[norm.cursor[norm.tab]];
+	const at = norm.details.lastIndexOf("/");
+	const [feature, number] = [norm.details.slice(0, at), norm.details.slice(at + 1)];
+	const ticket = (dashboard?.tickets ?? []).find((t) => t.feature === feature && t.number === number);
+	return ticket ? { kind: "ticket", feature, number, status: ticket.status, blockedBy: ticket.blockedBy ?? [] } : undefined;
+}
+
 /** Move the current tab's cursor one row, clamped at both ends of its rows. */
 function moveCursor(state, dashboard, step) {
 	const norm = normalize(state, dashboard);
+	if (detailsCoverList(norm)) return { state: norm, effects: [] };
 	const rows = tabRows(norm.tab, dashboard, norm);
 	if (!rows.length) return { state: norm, effects: [] };
 	const next = Math.max(0, Math.min(norm.cursor[norm.tab] + step, rows.length - 1));
@@ -406,7 +433,7 @@ function folderRows(tab, dashboard, view) {
 /** Collapse (or expand) the feature under the Queue or Resolved cursor; the other tabs have no folders. */
 function collapse(state, dashboard, fold) {
 	const norm = normalize(state, dashboard);
-	if (norm.tab !== "queue" && norm.tab !== "resolved") return { state: norm, effects: [] };
+	if ((norm.tab !== "queue" && norm.tab !== "resolved") || detailsCoverList(norm)) return { state: norm, effects: [] };
 	const row = folderRows(norm.tab, dashboard, norm)[norm.cursor[norm.tab]];
 	if (!row) return { state: norm, effects: [] };
 	const collapsed = new Set(norm.collapsed);
@@ -419,6 +446,8 @@ function collapse(state, dashboard, fold) {
 function enterKey(state, dashboard) {
 	const norm = normalize(state, dashboard);
 	if (norm.tab === "queue" || norm.tab === "resolved") {
+		// Details already open stay on their ticket: the row under the hidden cursor may be another.
+		if (norm.details) return { state: norm, effects: [] };
 		const row = folderRows(norm.tab, dashboard, norm)[norm.cursor[norm.tab]];
 		if (row?.kind !== "ticket") return { state: norm, effects: [] };
 		return { state: { ...norm, details: `${row.feature}/${row.number}` }, effects: [] };
@@ -558,7 +587,7 @@ function editSearchKey(state, key, dashboard) {
 function pauseKey(state, dashboard) {
 	const norm = normalize(state, dashboard);
 	if (norm.tab !== "queue" && norm.tab !== "resolved") return { state: norm, effects: [] };
-	const row = folderRows(norm.tab, dashboard, norm)[norm.cursor[norm.tab]];
+	const row = actedRow(norm, dashboard);
 	if (!row?.feature) return { state: norm, effects: [] };
 	return { state: norm, effects: [{ type: "toggle-pause", feature: row.feature }] };
 }
@@ -576,8 +605,9 @@ function startSelected(state, dashboard) {
 		return { state: { ...norm, notice: `a runner is already working (pid ${run.pid})` }, effects: [] };
 	}
 	const rows = folderRows(norm.tab, dashboard, norm);
-	const row = rows[norm.tab === "queue" || norm.tab === "resolved" ? norm.cursor[norm.tab] : norm.cursor.queue];
+	const row = norm.tab === "queue" || norm.tab === "resolved" ? actedRow(norm, dashboard) : rows[norm.cursor.queue];
 	if (row?.kind !== "ticket") {
+		if (detailsCoverList(norm)) return { state: { ...norm, notice: `${norm.details} is no longer in the tracker` }, effects: [] };
 		const where = row ? `the feature ${row.feature}` : "an empty queue";
 		return { state: { ...norm, notice: `no ticket selected: the cursor is on ${where}` }, effects: [] };
 	}

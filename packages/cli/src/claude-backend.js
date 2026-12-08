@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { classifyError } from "shiftwork-core";
-import { runAgent, spawnAgent } from "./spawn-agent.js";
+import { exitError, runAgent, spawnAgent } from "./spawn-agent.js";
 
 /**
  * Claude Code backend: `claude -p` with `--output-format stream-json`.
@@ -22,12 +22,21 @@ export function createClaudeBackend(options = {}) {
 			if (!(await isOnPath(command, options.env))) return false;
 			const args = ["-p", "--model", model, "--output-format", "stream-json", "--dangerously-skip-permissions", ...(options.args ?? []), "Reply with exactly: OK"];
 			const result = await runAgent(command, args, { env: { ...process.env, ...options.env }, timeoutMs });
-			return !result.error && result.code === 0 && classifyError(`${result.stdout}\n${result.stderr}`) === null;
+			if (result.error || result.code !== 0) return false;
+			// The stream is read as events, not as text: every healthy run carries a
+			// `"type":"rate_limit_event"` line (status "allowed"), which as text reads like a limit.
+			const map = createClaudeMapper();
+			const failed = result.stdout.split("\n").some((line) => {
+				const event = line.trim() ? parseStreamJsonLine(line) : null;
+				return event ? map(event).some((mapped) => mapped.type === "error") : false;
+			});
+			return !failed && classifyError(result.stderr) === null;
 		},
 
 		async startShift({ cwd, route, prompt, systemPrompt }) {
 			if (!(await isOnPath(command, options.env))) {
-				return unavailableShift(`${command}: command not found`);
+				// The runner knows a missing CLI by the backend's own command name, so a custom path follows it.
+				return unavailableShift(command === "claude" ? "claude: command not found" : `claude: command not found (${command})`);
 			}
 
 			const dir = await mkdtemp(join(tmpdir(), "shiftwork-claude-"));
@@ -66,6 +75,7 @@ export function createClaudeBackend(options = {}) {
 			const queue = eventQueue();
 			const map = createClaudeMapper();
 			let ended = false;
+			let streamError = null;
 			let stopping = false;
 			const timeoutMs = options.timeoutMs ?? SAFETY_TIMEOUT_MS;
 
@@ -77,6 +87,7 @@ export function createClaudeBackend(options = {}) {
 			let cleanupDone = null;
 			const finish = async (stopReason, errorMessage) => {
 				if (queue.closed) return cleanupDone;
+				for (const mapped of map.flush()) queue.push(mapped);
 				if (errorMessage) queue.push({ type: "error", message: errorMessage });
 				if (!ended) queue.push({ type: "end", stopReason });
 				queue.close();
@@ -95,6 +106,7 @@ export function createClaudeBackend(options = {}) {
 					if (!event) return;
 					for (const mapped of map(event)) {
 						if (mapped.type === "end") ended = true;
+						if (mapped.type === "error") streamError = mapped.message;
 						queue.push(mapped);
 					}
 				},
@@ -104,7 +116,7 @@ export function createClaudeBackend(options = {}) {
 					const message = timedOut
 						? `claude timed out after ${Math.round(timeoutMs / 60_000)} min (safety timeout)`
 						: code !== 0
-							? agent.stderrTail() || `claude exited with code ${code}`
+							? exitError(streamError, agent.stderrTail() || `claude exited with code ${code}`)
 							: undefined;
 					finish(code === 0 ? "stop" : "error", message);
 				},
@@ -143,21 +155,37 @@ function parseStreamJsonLine(line) {
  * and counts as one turn. The formats come from a recorded transcript (test/fixtures/claude-stream.jsonl):
  * - `assistant`: message.usage { input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens }
  * - `rate_limit_event`: rate_limit_info { status: "allowed" | "allowed_warning" | "rejected", rateLimitType, resetsAt (epoch s) }
- * - `result`: { subtype, is_error, result, num_turns, total_cost_usd }
+ * - `result`: { subtype, is_error, result, num_turns, total_cost_usd, usage (the run's totals) }
+ *
+ * `output_tokens` on a message's lines is a partial count taken while it streams (3 on every line
+ * of the transcript, whose run wrote 349). So a message's turn is emitted when the message is
+ * over (the next message, the `result`, or `flush()`), with the highest count its lines showed,
+ * and the run's last turn takes what `result.usage.output_tokens` says is still uncounted.
  */
 export function createClaudeMapper() {
 	const seen = new Set();
-	return function map(event) {
+	let pending = null;
+	let outputCounted = 0;
+	function closeTurn(out, runOutput) {
+		if (!pending) return;
+		const output = typeof runOutput === "number" ? Math.max(pending.output, runOutput - outputCounted) : pending.output;
+		outputCounted += output;
+		out.push({ type: "turn", model: pending.model, usage: { input: pending.input, output, totalTokens: pending.input + output }, costUsd: 0 });
+		pending = null;
+	}
+	function map(event) {
 		if (!event || typeof event !== "object") return [];
 		const out = [];
 		if (event.type === "assistant" && event.message) {
 			const message = event.message;
-			if (message.id && !seen.has(message.id)) {
+			const u = message.usage ?? {};
+			if (message.id && message.id === pending?.id) {
+				pending.output = Math.max(pending.output, u.output_tokens ?? 0);
+			} else if (message.id && !seen.has(message.id)) {
 				seen.add(message.id);
-				const u = message.usage ?? {};
+				closeTurn(out);
 				const context = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
-				const output = u.output_tokens ?? 0;
-				out.push({ type: "turn", model: message.model, usage: { input: context, output, totalTokens: context + output }, costUsd: 0 });
+				pending = { id: message.id, model: message.model, input: context, output: u.output_tokens ?? 0 };
 				out.push({ type: "context", tokens: context });
 			}
 			for (const block of message.content ?? []) {
@@ -171,12 +199,20 @@ export function createClaudeMapper() {
 				out.push({ type: "error", message: `Claude ${info.rateLimitType ?? "plan"} usage limit reached (${info.status}).${resets}` });
 			}
 		} else if (event.type === "result") {
+			closeTurn(out, event.usage?.output_tokens);
 			if (typeof event.total_cost_usd === "number") out.push({ type: "cost", costUsd: event.total_cost_usd });
 			if (event.is_error) out.push({ type: "error", message: String(event.result ?? event.subtype ?? "claude error") });
 			out.push({ type: "end", stopReason: event.is_error ? "error" : "stop" });
 		}
 		return out;
+	}
+	// A run cut short has no `result`: its last message still counts as a turn.
+	map.flush = () => {
+		const out = [];
+		closeTurn(out);
+		return out;
 	};
+	return map;
 }
 
 const TOOL_INPUT_CHARS = 500;
@@ -203,12 +239,14 @@ function isBlockingRateLimit(status) {
 
 /** Stateless convenience for single events (tests); prefer createClaudeMapper for a stream. */
 export function mapClaudeEvent(event) {
-	return createClaudeMapper()(event);
+	const map = createClaudeMapper();
+	return [...map(event), ...map.flush()];
 }
 
 async function isOnPath(command, env) {
 	try {
-		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
+		// The command is an argument, not shell text: a path with a space stays one word.
+		execFileSync("sh", ["-c", 'command -v "$1"', "sh", command], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
 		return true;
 	} catch {
 		return false;

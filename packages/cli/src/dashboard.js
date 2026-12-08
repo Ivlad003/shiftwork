@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, VERSION } from "shiftwork-core";
+import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, VERSION, workerLabel } from "shiftwork-core";
 import { formatBudget } from "./dry-run.js";
 import { readIssueState } from "./github-import.js";
 import { parsePostKey } from "./github-post.js";
@@ -790,14 +790,14 @@ function agentsHead(run, cooldowns, now) {
 	return runnerHead(run, cooldowns, now);
 }
 
-/** One worker row: ticket, model ref, tier, shift/attempt, usage, budget, elapsed. */
+/** One worker row: ticket, model ref, tier, shift/attempt (`advisor call` for one), usage, budget, elapsed. */
 function agentRow(w, run, now) {
 	const t = w.ticket ?? {};
 	const key = `${t.feature ?? "?"}/${t.number ?? "?"}`;
 	const usage = w.usage ?? {};
 	const parts = [t.title ? `${key} ${t.title}` : key, w.model ?? "?"];
 	if (w.tier) parts.push(w.tier);
-	parts.push(`shift ${w.shift ?? 1} · attempt ${w.attempt ?? 1}`, `${usage.tokens ?? 0} tokens`, formatMoney(usage.costUsd), `${usage.turns ?? 0} turns`);
+	parts.push(workerLabel(w), `${usage.tokens ?? 0} tokens`, formatMoney(usage.costUsd), `${usage.turns ?? 0} turns`);
 	if (usage.contextPct) parts.push(`ctx ${usage.contextPct}%`);
 	const budget = w.budget && Object.keys(w.budget).length ? formatBudget(w.budget) : null;
 	if (budget) parts.push(budget);

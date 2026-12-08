@@ -127,3 +127,35 @@ test("runAgent collects output for short calls such as probes", async () => {
 	const missing = await runAgent("shiftwork-no-such-binary", []);
 	assert.ok(missing.error);
 });
+
+test("the run ends when the agent exits, although a process it left running still holds stdout", { timeout: 20_000 }, async () => {
+	// The background sleep inherits the stdout pipe: "close" would wait 30 s for it.
+	const { agent, lines, closed } = run("sh", ["-c", "sleep 30 & echo $!; echo done"], { pipeGraceMs: 100 });
+	let giveUp;
+	const exit = await Promise.race([closed, new Promise((resolve) => (giveUp = setTimeout(() => resolve(null), 5_000)))]);
+	clearTimeout(giveUp);
+	const grandchild = Number(lines[0]);
+	try {
+		assert.ok(exit, "onClose came after the pipe grace, not when the pipe closed");
+		assert.equal(exit.code, 0);
+		assert.deepEqual(lines.slice(1), ["done"], "what the agent wrote before it exited was still read");
+		assert.ok(alive(grandchild), "ending the run does not kill what is left: kill() does");
+	} finally {
+		await agent.kill();
+	}
+	assert.ok(await waitFor(() => !alive(grandchild)), "kill() still reaches the process the agent left behind");
+});
+
+test("an argv too long to spawn (E2BIG) is reported through onError, after spawnAgent has returned", async () => {
+	const tooLong = ["-c", ":", "x".repeat(3 * 1024 * 1024)];
+	let agent;
+	const error = await new Promise((resolve) => {
+		agent = spawnAgent("sh", tooLong, { onError: resolve, onClose: () => resolve(new Error("it spawned")) });
+	});
+	assert.match(error.message, /E2BIG/);
+	assert.equal(agent.exited, true);
+	await agent.kill();
+
+	const result = await runAgent("sh", tooLong);
+	assert.match(result.error?.message ?? "", /E2BIG/, "runAgent resolves with the error instead of throwing");
+});

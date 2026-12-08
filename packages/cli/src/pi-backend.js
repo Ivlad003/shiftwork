@@ -90,12 +90,13 @@ function packageRootOf(file) {
  * route). With the default `isolateExtensions: "auto"`, a model pi does not list without its
  * extensions (a provider an extension registers) runs with them loaded; `true` always isolates,
  * `false` never does.
- * Options: { root?, args?: string[], env?: object, timeoutMs?, isolateExtensions?: "auto" | boolean = "auto" }
+ * Options: { root?, args?: string[], env?: object, timeoutMs?, isolateExtensions?: "auto" | boolean = "auto",
+ * RpcClient? } — `RpcClient` replaces the located pi's client class (a test seam).
  */
 export function createPiBackend(options = {}) {
 	const pi = locatePi({ root: options.root });
 	const mode = options.isolateExtensions ?? "auto";
-	let RpcClient;
+	let RpcClient = options.RpcClient;
 	// `pi --no-extensions --list-models`, read once per backend: the models a shift can use isolated.
 	let builtin;
 	const builtinModels = () =>
@@ -146,9 +147,21 @@ export function createPiBackend(options = {}) {
 
 			const queue = eventQueue();
 			let epoch = 0;
+			// The swap in flight, or the compaction before it, if any: a settle's `end` read meanwhile
+			// waits for it (see `events`).
+			let swap = null;
+			// pi's model list, read once when the shift starts (see `contextWindow`).
+			let availableModels = [];
+			// Settles seen and pi runs started (a prompt answered "started"): fewer settles than runs
+			// means a run is still going. `staleSettle` is the number of an old run's settle that came
+			// after a swap moved the epoch (see `swapModel`); 0 when there is none.
+			let settles = 0;
+			let startedRuns = 0;
+			let staleSettle = 0;
 			const finish = async (stopReason) => {
 				if (queue.closed) return;
-				queue.push({ type: "end", stopReason, epoch });
+				// `final`: the shift's own end (stop, abort, exit, timeout), never an old model's settle.
+				queue.push({ type: "end", stopReason, final: true });
 				queue.close();
 				clearTimeout(timer);
 				await client.stop().catch(() => {});
@@ -179,9 +192,10 @@ export function createPiBackend(options = {}) {
 						})
 						.catch(() => {});
 				}
-				// Keep the process alive after settle so set_model + follow_up can continue the same shift.
+				// Keep the process alive after settle so set_model + a follow-up prompt can continue the same shift.
 				if (event.type === "agent_settled") {
-					queue.push({ type: "end", stopReason: lastStop === "error" ? "error" : (lastStop ?? "stop"), epoch });
+					settles += 1;
+					queue.push({ type: "end", stopReason: lastStop === "error" ? "error" : (lastStop ?? "stop"), epoch, seq: settles });
 				}
 			});
 
@@ -195,7 +209,10 @@ export function createPiBackend(options = {}) {
 					if (!queue.closed) queue.push(piError(`pi exited with code ${code}: ${client.getStderr().slice(-500)}`));
 					finish("error");
 				});
+				const models = client.getAvailableModels().catch(() => []);
 				const disposition = await client.prompt(prompt);
+				if (disposition === "started") startedRuns += 1;
+				availableModels = (await models) ?? [];
 				if (disposition === "handled") finish("stop");
 			} catch (error) {
 				queue.push(piError(error.message));
@@ -206,7 +223,14 @@ export function createPiBackend(options = {}) {
 				capabilities: { inPlaceHandoff: true },
 				events: (async function* () {
 					for await (const event of queue.iterate()) {
-						if (event.type === "end" && event.epoch < epoch) continue;
+						if (event.type === "end" && !event.final) {
+							// A reader can be waiting while a swap runs (the runner's wall-clock path), so a
+							// settle is judged only once the swap (and a compaction before it) has moved the
+							// epoch, or failed and left it. An old run's settle that came after the epoch moved
+							// is dropped by its number.
+							while (swap) await swap.catch(() => {});
+							if (event.epoch < epoch || event.seq === staleSettle) continue;
+						}
 						if (event.type === "end") {
 							yield { type: "end", stopReason: event.stopReason };
 						} else {
@@ -223,22 +247,75 @@ export function createPiBackend(options = {}) {
 				async close() {
 					await finish(lastStop === "error" ? "error" : (lastStop ?? "stop"));
 				},
+				/**
+				 * Continue this shift on `model`. The epoch moves only once the model and thinking level
+				 * are set: a settle that arrives while they are being set belongs to the old model, so its
+				 * `end` is dropped and the shift goes on. The events hold such an `end` until the swap is
+				 * done, even when a reader is already waiting for it. The continue text is a prompt with
+				 * streaming behaviour "followUp": queued while pi streams, and a new pi run when pi has
+				 * already settled (a bare `follow_up` would only queue then, and the shift would sit idle).
+				 *
+				 * The old run can also settle during the continue prompt's own round trip, after the epoch
+				 * moved: pi takes the prompt once it has emitted `agent_settled`, then answers "started".
+				 * So when a run was still going as the epoch moved and the prompt started a new one, the
+				 * first settle after the move is the old run's, and its `end` is dropped by number. The
+				 * number is taken before the prompt: its answer can come after the new run's own settle.
+				 */
 				async swapModel(model, thinking) {
-					epoch += 1;
 					const slash = model.indexOf("/");
 					const provider = slash === -1 ? model : model.slice(0, slash);
 					const modelId = slash === -1 ? model : model.slice(slash + 1);
-					await client.setModel(provider, modelId);
-					if (thinking) await client.setThinkingLevel(thinking);
-					await client.followUp("Continue the ticket. The model has been swapped; read the ticket's Comments for the handoff.");
+					const current = (async () => {
+						await client.setModel(provider, modelId);
+						if (thinking) await client.setThinkingLevel(thinking);
+						// No await from here to the prompt: these three read the same moment.
+						const wasRunning = settles < startedRuns;
+						epoch += 1;
+						const firstAfter = settles + 1;
+						const disposition = await client.prompt("Continue the ticket. The model has been swapped; read the ticket's Comments for the handoff.", undefined, "followUp");
+						if (disposition === "started") {
+							startedRuns += 1;
+							if (wasRunning) staleSettle = firstAfter;
+						}
+						// An extension that takes the text while pi is idle starts no run, so no settle would
+						// come; the runner falls back to a fresh handoff on the throw.
+						if (disposition === "handled" && settles >= startedRuns) throw new Error("pi handled the continue prompt without starting a run");
+					})();
+					swap = current;
+					try {
+						await current;
+					} finally {
+						if (swap === current) swap = null;
+					}
 				},
-				compact: (instructions) => client.compact(instructions),
+				/**
+				 * Compact pi's context before a swap. pi aborts the run first, so every settle up to the
+				 * compaction's end belongs to the old run: the compaction holds a settle's `end` as a swap
+				 * does, and the epoch moves once it resolves. The runner compacts only right before
+				 * `swapModel`, or falls back to a fresh handoff, whose abort gives the shift its own end.
+				 */
+				async compact(instructions) {
+					const current = client.compact(instructions).then((result) => {
+						epoch += 1;
+						return result;
+					});
+					swap = current;
+					try {
+						return await current;
+					} finally {
+						if (swap === current) swap = null;
+					}
+				},
+				/**
+				 * The context window pi gives `model`, from the list read when the shift started. No
+				 * round trip: the runner asks between its wall-clock tick and the swap, and a settle that
+				 * landed in such a round trip would reach a waiting reader as the shift's end.
+				 */
 				async contextWindow(model) {
-					const models = await client.getAvailableModels().catch(() => []);
 					const slash = model.indexOf("/");
 					const provider = slash === -1 ? model : model.slice(0, slash);
 					const id = slash === -1 ? model : model.slice(slash + 1);
-					return models.find((m) => m.provider === provider && m.id === id)?.contextWindow;
+					return availableModels.find((m) => m.provider === provider && m.id === id)?.contextWindow;
 				},
 				client,
 			};

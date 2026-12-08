@@ -38,11 +38,11 @@ _Avoid_: dependency, prerequisite
 
 **Frontier**:
 The tickets that are ready for an agent and whose blockers are all resolved, outside **paused features**. The runner works it feature by feature: it stays on the current feature while that feature has a ready ticket.
+_Avoid_: queue, backlog, next tasks
 
 **Paused feature**:
 A feature whose spec has `**Status:** paused` (`shiftwork feature pause`): none of its tickets is on the frontier until it is resumed.
 _Avoid_: frozen, disabled feature
-_Avoid_: queue, backlog, next tasks
 
 **Claim**:
 A runner's exclusive hold on a ticket while it works on it, so no other runner takes the same ticket.
@@ -59,6 +59,26 @@ _Avoid_: protected file, locked path
 **Research rollback**:
 An implementation shift ending with `<shiftwork:needs-research reason="…"/>`: the runner files a research ticket in the feature and blocks the ticket on it, once per ticket, with no human in between.
 _Avoid_: research request, escalation
+
+**Focus**:
+The skill groups and context pointers the runner picks for a ticket each time it takes it, before its first shift: by code and, when configured, with a focus call. Every shift of that claim is pointed at them. It never changes the route. See ADR-0008.
+_Avoid_: preparation, prep, briefing, priming, warm-up
+
+**Focus file**:
+The runner-owned file `.scratch/<feature>/focus/<NN>.md` recording a ticket's focus, its approach when a focus call wrote one, and the hash of its inputs, for the operator and later claims. Only a focus call's record and, in phase 3, a classifier pick are read back from it, validated again.
+_Avoid_: brief, context pack, primer, summary
+
+**Context pointer**:
+A repo path the focus names for a shift to read, with a reason of a few words, never the file's content.
+_Avoid_: snippet, excerpt, attachment
+
+**Focus call**:
+One fresh-context exchange with a model, before a claim's first shift and in a throwaway worktree, that reads the ticket and the code and writes the ticket's approach, extra context pointers and skill picks; the runner validates them into the focus file. It takes no shift number. See ADR-0008.
+_Avoid_: prep shift, focus session, focus run, briefing
+
+**Approach**:
+The one to five sentences a focus call writes on how to do a ticket: which files to change, how its Verify commands will prove it, what to watch for. Kept in the focus file and pointed at from every worker shift's prompt; weighed, never obeyed.
+_Avoid_: plan, brief, strategy, recipe
 
 ### Execution
 
@@ -93,6 +113,22 @@ _Avoid_: merge clash, collision
 **Review shift**:
 One shift in a fresh context on its own tier, judging a ticket's change and ending with a verdict: accept, reopen or follow-up. By default it runs on the unlanded branch, in the ticket's worktree, before anything lands; `review.when: "after-land"` moves it after the landing.
 _Avoid_: code review, QA pass, checker
+
+**Advisor**:
+A second model, on its own tier, that the runner asks at an advice point for at most three advice notes for a ticket's next shift. It reads and decides nothing; the runner undoes what it changes. See ADR-0008.
+_Avoid_: supervisor, watchdog, critic, reviewer, coach, copilot, orchestrator
+
+**Advisor call**:
+One fresh-context exchange with the advisor through the backend, with its own provider slot and budget. It takes no shift number and writes an `### Advice` block instead of a shift report.
+_Avoid_: advisor session, advisor run, advisor review, consultation
+
+**Advice point**:
+A place between two shifts of one ticket where the runner may make an advisor call: after a failed verify gate or frozen-path hit, after a stall handoff and, when configured, after a budget handoff.
+_Avoid_: checkpoint, hook, breakpoint, iteration
+
+**Advice note**:
+One note from an advisor call, with a severity of critical, concern or nit, recorded on one line under `### Advice` and pointed at from the next worker shift's prompt.
+_Avoid_: advisory, finding, warning, hint; for the severity: blocker, level, priority
 
 **Dual shift**:
 A ticket's first round worked by two **candidate** shifts on two models, each in its own worktree and through its own verify gate, then combined by one **merge shift** when both pass. See ADR-0007.
@@ -135,6 +171,10 @@ _Avoid_: bundle, pack
 **Preloaded skill**:
 A skill whose full instructions go into the shift's starting context, instead of being left for the model to load itself.
 _Avoid_: inlined skill, forced skill
+
+**Skill catalog**:
+The configured skill groups with each skill's name and description, read by code from the `SKILL.md` frontmatter of the skill sources.
+_Avoid_: registry, skill index, manifest
 
 ### Limits
 

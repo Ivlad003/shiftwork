@@ -54,6 +54,33 @@ test("migrate moves Shiftwork's files to .shiftwork/ and leaves pi's own in .pi/
 	assert.equal(existsSync(join(root, ".pi", "skills")), true, "pi's skills stay");
 });
 
+test("migrate moves the jobs file and its item state too", async () => {
+	const root = await legacyRepo();
+	await writeFile(join(root, ".pi", "jobs.json"), '{"jobs":[]}');
+	await writeFile(join(root, ".pi", "jobs-state.json"), '{"jobs":{}}');
+	const io = capture();
+	assert.equal(await migrate(["--dir", root], io), 0);
+	assert.ok(io.out.includes("moved .pi/jobs.json → .shiftwork/jobs.json"), io.out.join("\n"));
+	assert.equal(await readFile(join(root, ".shiftwork", "jobs.json"), "utf8"), '{"jobs":[]}');
+	assert.equal(await readFile(join(root, ".shiftwork", "jobs-state.json"), "utf8"), '{"jobs":{}}');
+	assert.equal(existsSync(join(root, ".pi", "jobs.json")), false);
+	assert.equal(existsSync(join(root, ".pi", "jobs-state.json")), false);
+	assert.equal(existsSync(join(root, ".pi", "settings.json")), true, "pi's settings stay");
+});
+
+test("migrate picks up a jobs file that an earlier migrate left in .pi/", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-migrate-"));
+	await mkdir(join(root, ".pi"));
+	await mkdir(join(root, ".shiftwork"));
+	await writeFile(join(root, ".pi", "jobs.json"), '{"jobs":[]}');
+	await writeFile(join(root, ".shiftwork", "shiftwork.json"), "{}");
+	const io = capture();
+	assert.equal(await migrate(["--dir", root], io), 0);
+	assert.deepEqual(io.out, ["moved .pi/jobs.json → .shiftwork/jobs.json", "1 file moved; pi's own files stay in .pi/"]);
+	assert.equal(existsSync(join(root, ".shiftwork", "jobs.json")), true);
+	assert.equal(existsSync(join(root, ".pi", "jobs.json")), false);
+});
+
 test("migrate is idempotent and skips files already in .shiftwork/", async () => {
 	const root = await legacyRepo();
 	await mkdir(join(root, ".shiftwork"));
@@ -91,4 +118,46 @@ test("shiftwork migrate is wired into the CLI and its help", async () => {
 	assert.match(stdout, /moved \.pi\/shiftwork\.json → \.shiftwork\/shiftwork\.json/);
 	const help = await promisify(execFile)(process.execPath, [bin, "help"]);
 	assert.match(help.stdout, /shiftwork migrate \[--dry-run\]/);
+});
+
+test("migrate takes the .agents/skills/ line an earlier version left out of info/exclude, and nothing else", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const root = await mkdtemp(join(tmpdir(), "sw-migrate-git-"));
+	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+	const exclude = join(root, ".git", "info", "exclude");
+	await mkdir(join(root, ".git", "info"), { recursive: true });
+	const block = "# shiftwork shift 1b2c: skill links, removed when the shift ends\n/.agents/skills/tdd\n";
+	await writeFile(exclude, `# git's own comment\n*.local\n.agents/skills/\n${block}`);
+	// The line did its harm here: a skill the repo adds is invisible to git.
+	await mkdir(join(root, ".agents", "skills", "mine"), { recursive: true });
+	await writeFile(join(root, ".agents", "skills", "mine", "SKILL.md"), "# mine\n");
+	const untracked = () => execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: root, encoding: "utf8" });
+	assert.equal(untracked(), "");
+
+	const dry = capture();
+	assert.equal(await migrate(["--dry-run", "--dir", root], dry), 0);
+	assert.deepEqual(dry.out, ['would remove the ".agents/skills/" line from .git/info/exclude']);
+	assert.match(await readFile(exclude, "utf8"), /^\.agents\/skills\/$/m);
+
+	const io = capture();
+	assert.equal(await migrate(["--dir", root], io), 0);
+	assert.match(io.out.join("\n"), /removed the "\.agents\/skills\/" line from \.git\/info\/exclude/);
+	assert.equal(await readFile(exclude, "utf8"), `# git's own comment\n*.local\n${block}`);
+	assert.match(untracked(), /\.agents\/skills\/mine\/SKILL\.md/);
+
+	const again = capture();
+	assert.equal(await migrate(["--dir", root], again), 0);
+	assert.match(again.out.join("\n"), /nothing to migrate/);
+});
+
+test("a repo that still has the legacy line is told so, with the command that removes it", async () => {
+	const { hasLegacySkillsExclude, hintLegacySkillsExclude, withoutLegacySkillsExclude } = await import("../src/skills-exclude.js");
+	const said = [];
+	hintLegacySkillsExclude("/repo/.git/info/exclude", "*.local\n  .agents/skills/  \n", (line) => said.push(line));
+	hintLegacySkillsExclude("/repo/.git/info/exclude", "*.local\n/.agents/skills/tdd\n", (line) => said.push(line));
+	assert.equal(said.length, 1);
+	assert.match(said[0], /\/repo\/\.git\/info\/exclude still has "\.agents\/skills\/".*shiftwork migrate/);
+	// A shift's own anchored lines are not the legacy line.
+	assert.equal(hasLegacySkillsExclude("/.agents/skills/tdd\n/sub/.agents/skills/tdd\n"), false);
+	assert.equal(withoutLegacySkillsExclude("a\n.agents/skills/\nb\n"), "a\nb\n");
 });

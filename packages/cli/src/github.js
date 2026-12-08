@@ -168,6 +168,20 @@ export function createGitHub({ root, repo, gh = "gh", exec, warn = console.error
 		},
 
 		/**
+		 * The login that last edited the issue description, or the issue's author when nobody
+		 * has: GraphQL's `editor` (REST has no such field). The sync asks before it takes a
+		 * changed description as an answer.
+		 */
+		async issueBodyEditor(n) {
+			const [owner, name] = (await resolveRepo()).split("/");
+			const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){author{login} editor{login}}}}";
+			// `-f` keeps owner and name strings (a repo named `123` stays one); `-F` types the number.
+			const out = await ghJson("api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${n}`);
+			const issue = out?.data?.repository?.issue;
+			return issue?.editor?.login ?? issue?.author?.login;
+		},
+
+		/**
 		 * Replace the issue body. The text goes through a file so newlines and
 		 * quotes stay literal; Shiftwork never deletes the issue.
 		 */

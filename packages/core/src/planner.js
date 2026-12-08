@@ -124,17 +124,22 @@ function pickModel(args) {
  * Paid providers (`paidProviders`, pay per token) are a last resort: when a subscription provider of
  * the candidate chains frees up within `preferWaitMin`, wait for it instead of paying.
  */
-function preferWaitOverPaid(picked, { config, tierName, cooldowns, now, blockedModels = [] }) {
+function preferWaitOverPaid(picked, { ticket, config, routing, tierName, cooldowns, now, blockedModels = [] }) {
 	const paid = new Set(config.paidProviders ?? []);
 	// OpenRouter-style `:free` models and local `ollama/…` models cost nothing even when
 	// their provider is listed as paid.
 	const isPaid = (model) => paid.has(providerOf(model)) && !isFreeModel(model);
 	if (!picked.model || !isPaid(picked.model)) return picked;
+	// A pinned model has nothing to wait for: the ticket (or its type) names that model alone.
+	if (picked.model === (ticket?.model ?? routing?.model)) return picked;
 	const t = now instanceof Date ? now.getTime() : new Date(now).getTime();
 	const limit = t + (config.preferWaitMin ?? 30) * 60_000;
-	const candidates = [tierName, ...Object.keys(config.tiers ?? {})]
-		.flatMap((name) => config.tiers?.[name]?.chain ?? [])
-		.filter((model) => !isPaid(model) && !isBlocked(model, blockedModels));
+	// Worth the wait is only a model the planner would take ahead of this one once it is back:
+	// the tier's own chain, then the `crossTier` neighbour's, in pick order. Another tier's
+	// subscription provider changes nothing for this ticket — it would wait, then pay anyway.
+	const order = [tierName, neighbourTier(tierName, config)].flatMap((name) => config.tiers?.[name]?.chain ?? []);
+	const at = order.indexOf(picked.model);
+	const candidates = (at < 0 ? order : order.slice(0, at)).filter((model) => !isPaid(model) && !isBlocked(model, blockedModels));
 	const soonest = candidates
 		.map((model) => cooldownUntil(model, cooldowns))
 		.filter((until) => until && until.getTime() > t && until.getTime() <= limit)
@@ -236,13 +241,18 @@ function earliestCooldown(models, cooldowns, now) {
 	return new Date(Math.min(...times));
 }
 
-function crossTierPick(tierName, config, cooldowns, now, blockedModels, fullProviders = []) {
+/** The tier `crossTier` borrows from when a chain has nothing free: one step up or down the
+ * ladder. None for a tier with a name of its own (it is not on the ladder) or at the ladder's end. */
+function neighbourTier(tierName, config) {
 	const dir = config.crossTier;
 	if (dir !== "up" && dir !== "down") return undefined;
-	const order = ["quick", "standard", "premium"];
-	const idx = order.indexOf(tierName);
+	const idx = TIER_ORDER.indexOf(tierName);
 	if (idx < 0) return undefined;
-	const next = order[idx + (dir === "up" ? 1 : -1)];
+	return TIER_ORDER[idx + (dir === "up" ? 1 : -1)];
+}
+
+function crossTierPick(tierName, config, cooldowns, now, blockedModels, fullProviders = []) {
+	const next = neighbourTier(tierName, config);
 	if (!next) return undefined;
 	const free = firstFree(config.tiers?.[next]?.chain, cooldowns, now, blockedModels, fullProviders);
 	if (!free) return undefined;
@@ -440,11 +450,11 @@ function chooseHandoffTarget({ previousRoute, kind, config, cooldowns = [], now 
 		return undefined;
 	}
 	if (rule.to === "downgrade" || rule.to === "escalate") {
-		// Tier order is quick < standard < premium by convention.
-		const order = ["quick", "standard", "premium"];
-		const currentIdx = order.indexOf(previousRoute.tier);
-		const delta = rule.to === "escalate" ? 1 : -1;
-		const nextTier = order[currentIdx + delta];
+		// Tier order is quick < standard < premium by convention. A tier with a name of its own
+		// is not on that ladder: it has no tier above or below (index -1 + 1 would mean "quick").
+		const currentIdx = TIER_ORDER.indexOf(previousRoute.tier);
+		if (currentIdx < 0) return undefined;
+		const nextTier = TIER_ORDER[currentIdx + (rule.to === "escalate" ? 1 : -1)];
 		if (!nextTier) return undefined;
 		return firstFree(config.tiers?.[nextTier]?.chain, cooldowns, now, blockedModels, fullProviders);
 	}
@@ -494,18 +504,16 @@ function resolveSkills({ ticket, tier, skillGroups, skillSources }) {
 		}
 	}
 
-	const paths = groupsToPaths([...granted], skillGroups, skillSources, warnings);
-	const preload = groupsToPaths(
-		(tier?.preload ?? []).filter((group) => granted.has(group)),
-		skillGroups,
-		skillSources,
-		warnings,
-	);
+	// The group names too: `preload` holds file paths, which cannot say which groups are preloaded.
+	const groups = [...granted];
+	const preloadGroups = (tier?.preload ?? []).filter((group) => granted.has(group));
+	const paths = groupsToPaths(groups, skillGroups, skillSources, warnings);
+	const preload = groupsToPaths(preloadGroups, skillGroups, skillSources, warnings);
 
 	// Restrict the shift to this set only when skills are configured for the tier or the ticket;
 	// otherwise the backend keeps its own skill discovery.
 	const restricted = tier?.skills !== undefined || (ticket.skills?.length ?? 0) > 0;
-	return { paths, preload, warnings, restricted };
+	return { paths, preload, warnings, restricted, groups, preloadGroups };
 }
 
 function ensureGroup(group, skillGroups, ticket) {

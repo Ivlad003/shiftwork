@@ -88,6 +88,48 @@ export function openTracker(root) {
 			await writeAtomic(path, `${base}${section}\n${markdown.trim()}\n`);
 		},
 
+		/** The ticket's own text: what stands above `## Comments` (design §3.2). Never the
+		 * Comments: they carry replies from outside and may not set fields. */
+		async ticketHead(ticketOrClaim) {
+			return splitComments(await readFile(pathOf(ticketOrClaim), "utf8")).head;
+		},
+
+		/** Where the ticket's focus file goes: `.scratch/<feature>/focus/<NN>.md`, beside `issues/`.
+		 * `loadTickets` reads only `issues/`, so the file is never parsed as a ticket. */
+		focusPath: focusPathOf,
+
+		/** Write the ticket's focus file whole (atomically), creating `focus/`; returns its path. */
+		async writeFocus(ticketOrClaim, text) {
+			const path = focusPathOf(ticketOrClaim);
+			await mkdir(dirname(path), { recursive: true });
+			await writeAtomic(path, text);
+			return path;
+		},
+
+		/** The ticket's files as they are, for {@link restoreTicket}: the whole ticket file. While the
+		 * ticket is claimed only its runner writes the file, and the runner is waiting. */
+		async snapshotTicket(ticketOrClaim) {
+			const path = pathOf(ticketOrClaim);
+			return { path, text: await readFile(path, "utf8") };
+		},
+
+		/** Write a snapshot's text back when the file no longer holds it (a missing file included),
+		 * then resync the spec table as `setStatus` does. Whether anything had changed. */
+		async restoreTicket(ticketOrClaim, snapshot) {
+			const path = snapshot.path ?? pathOf(ticketOrClaim);
+			let now = null;
+			try {
+				now = await readFile(path, "utf8");
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+			if (now === snapshot.text) return false;
+			await mkdir(dirname(path), { recursive: true });
+			await writeAtomic(path, snapshot.text);
+			await syncSpecTable(root, featureOf(ticketOrClaim, path));
+			return true;
+		},
+
 		/** Add `number` to the ticket's `**Blocked by:**` line (a `None …` line is replaced); every
 		 * other byte is kept. A research rollback blocks the ticket on the research it filed. */
 		async addBlocker(ticketOrClaim, number) {
@@ -142,6 +184,14 @@ function pathOf(ticketOrClaim) {
 	return ticketOrClaim.ticket?.path ?? ticketOrClaim.path;
 }
 
+/** A scratch ticket's focus file: `.scratch/<feature>/focus/<NN>.md`, `<NN>` its number (else the
+ * file name's), in the feature directory that holds its `issues/`. */
+function focusPathOf(ticketOrClaim) {
+	const path = pathOf(ticketOrClaim);
+	const number = ticketOrClaim.ticket?.number ?? ticketOrClaim.number ?? basename(path).match(/^(\d+)-/)?.[1];
+	return join(dirname(dirname(path)), "focus", `${number}.md`);
+}
+
 function featureOf(ticketOrClaim, path) {
 	return ticketOrClaim.ticket?.feature ?? ticketOrClaim.feature ?? basename(dirname(dirname(path)));
 }
@@ -176,28 +226,38 @@ function applyTicketsTable(spec, table) {
 /** The file with only its Status line set to `status`: the line when there is one, else one
  * under the `#` title, else at the very top. Every other byte is kept. */
 export function applyStatusLine(text, status) {
+	const { head, comments } = splitComments(text);
 	const line = /^(\s*(?:\*\*)?Status:(?:\*\*)?[ \t]*)([^\r\n]*?)([ \t]*)$/im;
-	if (line.test(text)) {
-		return text.replace(line, (_all, prefix, _old, trailing) => `${prefix}${status}${trailing}`);
+	if (line.test(head)) {
+		return head.replace(line, (_all, prefix, _old, trailing) => `${prefix}${status}${trailing}`) + comments;
 	}
-	const titled = text.replace(/^(#[^\n]*\n)/, `$1\n**Status:** ${status}\n`);
-	return titled !== text ? titled : `**Status:** ${status}\n\n${text}`;
+	const titled = head.replace(/^(#[^\n]*\n)/, `$1\n**Status:** ${status}\n`);
+	return (titled !== head ? titled : `**Status:** ${status}\n\n${head}`) + comments;
+}
+
+/** A ticket file as its head (title, field lines, checkboxes) and its `## Comments` section
+ * (from the heading on; "" without one). Field lines are read and written in the head only:
+ * a `Status:` or `Verify:` line quoted in a comment is text, not the ticket's field. */
+export function splitComments(text) {
+	const cut = text.search(/^## Comments[ \t]*$/m);
+	return cut === -1 ? { head: text, comments: "" } : { head: text.slice(0, cut), comments: text.slice(cut) };
 }
 
 /** The file with `number` added to its Blocked by line: a `None …` (or empty) line becomes the
  * number, a list gains it once; without the line, one goes under the `#` title. */
 export function applyBlockedBy(text, number) {
+	const { head, comments } = splitComments(text);
 	const line = /^(\s*(?:\*\*)?Blocked by:(?:\*\*)?[ \t]*)([^\r\n]*?)([ \t]*)$/im;
-	const match = text.match(line);
+	const match = head.match(line);
 	if (!match) {
-		const titled = text.replace(/^(#[^\n]*\n)/, `$1\n**Blocked by:** ${number}\n`);
-		return titled !== text ? titled : `**Blocked by:** ${number}\n\n${text}`;
+		const titled = head.replace(/^(#[^\n]*\n)/, `$1\n**Blocked by:** ${number}\n`);
+		return (titled !== head ? titled : `**Blocked by:** ${number}\n\n${head}`) + comments;
 	}
 	const old = match[2].trim();
 	const numbers = /^none\b/i.test(old) || old === "" ? [] : (old.match(/\d+/g) ?? []);
 	if (numbers.some((n) => Number(n) === Number(number))) return text;
 	const value = /^none\b/i.test(old) || old === "" ? number : `${old}, ${number}`;
-	return text.replace(line, (_all, prefix, _old, trailing) => `${prefix}${value}${trailing}`);
+	return head.replace(line, (_all, prefix, _old, trailing) => `${prefix}${value}${trailing}`) + comments;
 }
 
 async function setStatusLine(path, status) {

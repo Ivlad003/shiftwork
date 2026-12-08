@@ -107,6 +107,27 @@ test("planShift: ticket -group removes a skill group", () => {
 	assert.deepEqual(route.skills.preload, ["/skills/shiftwork"]);
 });
 
+test("planShift: route.skills.groups is the tier's groups plus the ticket's + groups minus its - groups", () => {
+	assert.deepEqual(planShift({ ticket: t({ type: "code" }), config }).skills.groups, ["core", "design"]);
+	assert.deepEqual(planShift({ ticket: t({ type: "code", skills: ["+git", "-design"] }), config }).skills.groups, ["core", "git"]);
+	// A bare group adds it too, and a group the tier already grants is not listed twice.
+	assert.deepEqual(planShift({ ticket: t({ type: "code", skills: ["git", "+core"] }), config }).skills.groups, ["core", "design", "git"]);
+});
+
+test("planShift: route.skills.preloadGroups is the tier's preload minus a group the ticket removed", () => {
+	assert.deepEqual(planShift({ ticket: t({ type: "code" }), config }).skills.preloadGroups, ["core"]);
+	assert.deepEqual(planShift({ ticket: t({ type: "code", skills: ["+git"] }), config }).skills.preloadGroups, ["core"]);
+	const removed = planShift({ ticket: t({ type: "code", skills: ["-core"] }), config }).skills;
+	assert.deepEqual(removed.preloadGroups, []);
+	assert.deepEqual(removed.preload, []);
+	assert.deepEqual(removed.groups, ["design"]);
+});
+
+test("planShift: without skill config the route grants and preloads no group", () => {
+	const { skills } = planShift({ ticket: t(), config: validateConfig({ model: "a/b" }) });
+	assert.deepEqual([skills.groups, skills.preloadGroups, skills.restricted], [[], [], false]);
+});
+
 test("planShift: an unknown skill group on the ticket throws", () => {
 	assert.throws(() => planShift({ ticket: t({ type: "code", skills: ["+unknown"] }), config }), /unknown skill group "unknown"/);
 });
@@ -764,4 +785,71 @@ test("backends.claude.unlimited: true lifts every limit for claude models and fo
 test("planShift: the remaining ticket budget caps every shift, not only rule-targeted handoffs", () => {
 	const fresh = planShift({ ticket: t({ type: "code" }), config: budgetConfig, history: { ticketUsage: { maxCostUsd: 4.5 } } });
 	assert.equal(fresh.budget.maxCostUsd, 0.5);
+});
+
+test("planShift: escalate from a tier with a name of its own has no tier above — never the quick tier", () => {
+	const cfg = validateConfig({
+		defaultType: "code",
+		thinking: "low",
+		routing: { code: { tier: "review" } },
+		tiers: {
+			quick: { chain: ["fake/small"] },
+			review: { chain: ["fake/r1", "fake/r2"] },
+		},
+		onExceed: { stallTurns: { to: "escalate", mode: "new-process" }, maxTurns: { to: "downgrade", mode: "new-process" } },
+	});
+	const first = planShift({ ticket: t({ type: "code" }), config: cfg });
+	assert.equal(first.tier, "review");
+	for (const exceededKind of ["stallTurns", "maxTurns"]) {
+		const next = planShift({ ticket: t({ type: "code" }), config: cfg, history: { previousRoute: first, exceededKind, blockedModels: [first.model] } });
+		assert.equal(next.model, "fake/r2", `${exceededKind}: the rest of the ticket's own chain`);
+		assert.equal(next.tier, "review");
+	}
+});
+
+test("planShift: a paid pick waits only for a model the ticket could use instead", () => {
+	const cfg = validateConfig({
+		routing: { git: { tier: "quick" }, code: { tier: "standard" }, docs: { model: "paid/docs" } },
+		tiers: {
+			quick: { chain: ["paid/small"] },
+			standard: { chain: ["sub/a", "paid/b"] },
+			premium: { chain: ["top/opus"] },
+		},
+		paidProviders: ["paid"],
+		preferWaitMin: 30,
+	});
+	const now = new Date("2026-01-01T00:00:00Z");
+	// Subscription providers of other tiers come back in five minutes.
+	const soon = [
+		{ provider: "sub", until: "2026-01-01T00:05:00Z", kind: "server" },
+		{ provider: "top", until: "2026-01-01T00:05:00Z", kind: "server" },
+	];
+
+	const quick = planShift({ ticket: t({ type: "git" }), config: cfg, cooldowns: soon, now });
+	assert.equal(quick.model, "paid/small", "the quick tier has no subscription model: nothing to wait for");
+
+	const pinnedByType = planShift({ ticket: t({ type: "docs" }), config: cfg, cooldowns: soon, now });
+	assert.equal(pinnedByType.model, "paid/docs", "a type pinned to a paid model pays at once");
+
+	const pinnedByTicket = planShift({ ticket: t({ type: "code", model: "paid/b" }), config: cfg, cooldowns: soon, now });
+	assert.equal(pinnedByTicket.model, "paid/b", "a ticket pinned to a paid model pays at once");
+
+	const standard = planShift({ ticket: t({ type: "code" }), config: cfg, cooldowns: soon, now });
+	assert.equal(new Date(standard.wait).toISOString(), "2026-01-01T00:05:00.000Z", "its own chain's subscription model is still waited for");
+});
+
+test("planShift: with crossTier, a paid pick from the neighbour tier still waits for the ticket's own chain", () => {
+	const cfg = validateConfig({
+		routing: { code: { tier: "standard" } },
+		crossTier: "up",
+		tiers: {
+			standard: { chain: ["sub/a"] },
+			premium: { chain: ["paid/big"] },
+		},
+		paidProviders: ["paid"],
+		preferWaitMin: 30,
+	});
+	const now = new Date("2026-01-01T00:00:00Z");
+	const plan = planShift({ ticket: t({ type: "code" }), config: cfg, cooldowns: [{ provider: "sub", until: "2026-01-01T00:10:00Z", kind: "rate" }], now });
+	assert.equal(new Date(plan.wait).toISOString(), "2026-01-01T00:10:00.000Z");
 });

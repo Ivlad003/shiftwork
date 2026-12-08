@@ -98,6 +98,32 @@ test("status lists every running shift of a parallel: 2 run (fixture from a real
 	assert.match(stdout, /  parallel\/02\s+pid \d+\s+shift 1 · attempt 1 · fake\/m1/);
 });
 
+test("status lists an advisor call as advisor call next to its ticket's worker shift", async () => {
+	const root = await repo({ "f/01-a.md": t("01", "First") });
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	const ticket = { feature: "f", number: "01", title: "First" };
+	await writeFile(
+		join(root, ".shiftwork", "shiftwork-run.json"),
+		JSON.stringify({
+			runners: [
+				{
+					pid: process.pid,
+					running: true,
+					workers: [
+						{ ticket, attempt: 1, shift: 2, model: "fake/m1" },
+						{ ticket, attempt: "advice", shift: "advice", model: "adv/a1" },
+					],
+				},
+			],
+		}),
+	);
+
+	const { stdout } = await exec(["status", "--dir", root]);
+
+	assert.match(stdout, /Running shifts:\s*\n  f\/01\s+pid \d+\s+shift 2 · attempt 1 · fake\/m1\n  f\/01\s+pid \d+\s+advisor call · adv\/a1\n/);
+	assert.doesNotMatch(stdout, /shift advice/);
+});
+
 test("status prints a per-feature table with last route", async () => {
 	const root = await repo({
 		"orch/01-a.md": `${t("01", "First")}\n## Comments\n\n### Shift 1 — fake fake/m1 (low)\n- Ended: ok\n`,

@@ -106,3 +106,37 @@ test("a named lock is its own file, and a live holder is never taken over withou
 	await waiting;
 	assert.equal(entered, true);
 });
+
+test("a stale lock is taken over by one waiter at a time: a takeover in progress is waited for", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-lock-"));
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	await writeFile(lockPath(root), JSON.stringify({ pid: await deadPid(), token: "left behind" }));
+	// Another waiter (this live pid) is in the middle of removing that stale lock.
+	const guard = `${lockPath(root)}.takeover`;
+	await writeFile(guard, JSON.stringify({ pid: process.pid }));
+
+	let entered = false;
+	const waiting = withLock(root, async () => {
+		entered = true;
+	});
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.equal(entered, false, "the stale lock is not unlinked under the other waiter");
+	assert.equal(JSON.parse(await readFile(lockPath(root), "utf8")).token, "left behind");
+
+	await rm(guard);
+	await waiting;
+	assert.equal(entered, true);
+	await assert.rejects(readFile(guard), { code: "ENOENT" });
+});
+
+test("a takeover guard left by a dead pid does not block the lock", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-lock-"));
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	const pid = await deadPid();
+	await writeFile(lockPath(root), JSON.stringify({ pid, token: "left behind" }));
+	await writeFile(`${lockPath(root)}.takeover`, JSON.stringify({ pid }));
+
+	const startedAt = Date.now();
+	assert.equal(await withLock(root, async () => "ran"), "ran");
+	assert.ok(Date.now() - startedAt < 5_000);
+});

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { registerChild } from "./signal-stop.js";
 
 const DEFAULT_GRACE_MS = 5_000;
+const DEFAULT_PIPE_GRACE_MS = 1_000;
 const DEFAULT_TAIL_CHARS = 8192;
 
 /** Agent groups still running; the Shiftwork process kills what is left of them when it exits. */
@@ -27,9 +28,11 @@ function installExitHook() {
  * mid-edit. `kill()` (and a timeout) sends SIGTERM to the whole group, then SIGKILL after
  * `graceMs` if anything in it is still alive. Groups left at Shiftwork's exit are SIGKILLed.
  * stdin is closed: CLIs such as `opencode run` read piped stdin as extra prompt and wait for EOF.
+ * The run ends when the agent exits: something it left running may hold its stdout open, so the
+ * pipes get `pipeGraceMs` to close and are dropped after that.
  *
- * Options: { cwd?, env?, timeoutMs?, graceMs? = 5000, stderrTailChars? = 8192, stdoutTailChars? = 8192,
- *   onLine?(line), onClose?({ code, signal, timedOut }), onError?(error) }
+ * Options: { cwd?, env?, timeoutMs?, graceMs? = 5000, pipeGraceMs? = 1000, stderrTailChars? = 8192,
+ *   stdoutTailChars? = 8192, onLine?(line), onClose?({ code, signal, timedOut }), onError?(error) }
  */
 export function spawnAgent(command, args, options = {}) {
 	const graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
@@ -39,11 +42,21 @@ export function spawnAgent(command, args, options = {}) {
 	let stdoutTail = "";
 	let buffer = "";
 	let exited = false;
+	let closed = false;
 	let timedOut = false;
 	let killing = null;
 	let timer;
+	let pipeTimer;
 
-	const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+	let child;
+	try {
+		child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+	} catch (error) {
+		// Some failures (E2BIG: an argv longer than the system allows) are thrown, not emitted.
+		// Reported like the others, and after the caller has its handle, as an emitted one would be.
+		setImmediate(() => options.onError?.(error));
+		return { child: null, pid: undefined, kill: async () => {}, exited: true, stderrTail: () => "", stdoutTail: () => "" };
+	}
 
 	const signalGroup = (signal) => {
 		if (!child.pid) return;
@@ -122,15 +135,12 @@ export function spawnAgent(command, args, options = {}) {
 		for (const line of lines) options.onLine?.(line);
 	});
 
-	child.on("error", (error) => {
+	const close = (code, signal) => {
+		if (closed) return;
+		closed = true;
 		exited = true;
 		clearTimeout(timer);
-		forget();
-		options.onError?.(error);
-	});
-	child.on("close", (code, signal) => {
-		exited = true;
-		clearTimeout(timer);
+		clearTimeout(pipeTimer);
 		if (buffer) {
 			const rest = buffer;
 			buffer = "";
@@ -138,7 +148,26 @@ export function spawnAgent(command, args, options = {}) {
 		}
 		if (!groupAlive()) forget();
 		options.onClose?.({ code, signal, timedOut });
+	};
+
+	child.on("error", (error) => {
+		exited = true;
+		clearTimeout(timer);
+		forget();
+		options.onError?.(error);
 	});
+	child.on("exit", (code, signal) => {
+		exited = true;
+		// "close" waits for the pipes, and a process the agent left running (a dev server, a
+		// watcher) keeps them open: after a short grace the run ends without them. The group
+		// stays known, so kill() and Shiftwork's exit still stop what is left of it.
+		pipeTimer = setTimeout(() => {
+			child.stdout.destroy();
+			child.stderr.destroy();
+			close(code, signal);
+		}, options.pipeGraceMs ?? DEFAULT_PIPE_GRACE_MS);
+	});
+	child.on("close", close);
 
 	return {
 		child,
@@ -151,6 +180,17 @@ export function spawnAgent(command, args, options = {}) {
 		stderrTail: () => stderr,
 		stdoutTail: () => stdoutTail,
 	};
+}
+
+/**
+ * The error a failed run ends with: the exit's own message (stderr tail, exit code) after the
+ * error the stream already reported, when there was one. The runner keeps a shift's last error,
+ * and the stream's is the one that says why — a provider limit, with its reset time — so the
+ * exit message must add to it, never replace it.
+ */
+export function exitError(streamError, exitMessage) {
+	if (!streamError || exitMessage.includes(streamError)) return exitMessage;
+	return `${streamError}\n${exitMessage}`;
 }
 
 /**

@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { splitComments } from "./tracker.js";
 
 export const VERSION = "0.3.0";
 
@@ -8,10 +9,23 @@ export const READY = "ready-for-agent";
 export const CLAIMED = "claimed";
 export const RESOLVED = "resolved";
 
-const FIELD = (name) => new RegExp(`^\\s*(?:\\*\\*)?${name}:(?:\\*\\*)?\\s*(.+?)\\s*$`, "im");
+// A field's value stays on its own line: an empty `**Verify:**` is no field — neither the line
+// below it nor its own closing `**` (the lookahead keeps that from being read as the value).
+const FIELD = (name) => new RegExp(`^[ \\t]*(?:\\*\\*)?${name}:(?:\\*\\*)?(?!\\*\\*)[ \\t]*(\\S.*?)[ \\t]*$`, "im");
 
 function field(text, name) {
 	const match = text.match(FIELD(name));
+	if (!match) return undefined;
+	return match[1].replace(/<!--.*?-->/g, "").trim() || undefined;
+}
+
+// `**Focus:**` and `**Advisor:**` are read in their bold form only. `FIELD` makes the `**`
+// optional, so a `focus: true` line in a YAML block of the head would read as a field, and these
+// two lines turn on paid calls (design §3.9). The raw value is kept; the arm reads on|off|shadow.
+const BOLD_FIELD = (name) => new RegExp(`^[ \\t]*\\*\\*${name}:\\*\\*[ \\t]*(\\S.*?)[ \\t]*$`, "im");
+
+function boldField(text, name) {
+	const match = text.match(BOLD_FIELD(name));
 	if (!match) return undefined;
 	return match[1].replace(/<!--.*?-->/g, "").trim() || undefined;
 }
@@ -26,17 +40,24 @@ function list(value, separator = /[,·]/) {
 
 /**
  * Parse one ticket in the mattpocock-skills local tracker format, plus the
- * optional Shiftwork lines `Type`, `Model`, `Skills`, `Budget`, `Verify`, `Frozen` (and `Dual`, only when present).
+ * optional Shiftwork lines `Type`, `Model`, `Skills`, `Budget`, `Verify`, `Frozen` (and `Dual`,
+ * `**Focus:**` and `**Advisor:**`, only when present; the last two in their bold form only).
  */
 export function parseTicket(markdown, path = "") {
-	const heading = markdown.match(/^#\s+(\d+)\s*:\s*(.+)$/m);
+	// The ticket is what stands above `## Comments`. Comments hold shift reports, reviews and
+	// replies from outside (a GitHub issue thread): none of them may set a field — a reply
+	// with a `Verify:` line would otherwise become a command the gate runs.
+	const head = splitComments(markdown).head;
+	const heading = head.match(/^#\s+(\d+)\s*:\s*(.+)$/m);
 	const fileNumber = basename(path).match(/^(\d+)-/)?.[1];
 	const number = heading?.[1] ?? fileNumber;
 
-	const blocked = field(markdown, "Blocked by");
+	const focus = boldField(head, "Focus");
+	const advisor = boldField(head, "Advisor");
+	const blocked = field(head, "Blocked by");
 	const blockedBy = !blocked || /^none\b/i.test(blocked) ? [] : (blocked.match(/\d+/g) ?? []).map(pad);
 
-	const checkboxes = [...markdown.matchAll(/^\s*- \[( |x|X)\]\s+(.+)$/gm)].map((m) => ({
+	const checkboxes = [...head.matchAll(/^\s*- \[( |x|X)\]\s+(.+)$/gm)].map((m) => ({
 		done: m[1] !== " ",
 		text: m[2].trim(),
 	}));
@@ -45,19 +66,23 @@ export function parseTicket(markdown, path = "") {
 		path,
 		number: number ? pad(number) : undefined,
 		title: heading?.[2]?.trim(),
-		status: field(markdown, "Status")?.toLowerCase(),
+		status: field(head, "Status")?.toLowerCase(),
 		blockedBy,
-		type: field(markdown, "Type"),
-		model: field(markdown, "Model"),
-		skills: list(field(markdown, "Skills"), /\s+/),
-		budget: field(markdown, "Budget"),
-		verify: commands(field(markdown, "Verify")),
+		type: field(head, "Type"),
+		model: field(head, "Model"),
+		skills: list(field(head, "Skills"), /\s+/),
+		budget: field(head, "Budget"),
+		verify: commands(field(head, "Verify")),
 		// `**Frozen:**` globs: paths this ticket's shifts may not change (its gate's anchor).
-		frozen: globs(field(markdown, "Frozen")),
+		frozen: globs(field(head, "Frozen")),
 		checkboxes,
 		lastRoute: lastRoute(markdown),
 		// `**Dual:** yes|no`: this ticket's own opt-in to (or out of) dual shifts (ADR-0007).
-		...(field(markdown, "Dual") ? { dual: field(markdown, "Dual") } : {}),
+		...(field(head, "Dual") ? { dual: field(head, "Dual") } : {}),
+		// `**Focus:**` / `**Advisor:** on|off|shadow`: the ticket's own arm, which only narrows an
+		// enabled block or forces `on` inside it (design §3.1). Raw value; absent when the line is.
+		...(focus ? { focus } : {}),
+		...(advisor ? { advisor } : {}),
 	};
 }
 
@@ -159,9 +184,21 @@ export { detectTracker, openOpenSpecTracker, openRepoTracker, parseTasks } from 
 export { openCooldowns } from "./cooldowns.js";
 export { lockPath, withLock } from "./lock.js";
 export { isShiftworkFile, LEGACY_DIR, LEGACY_HINT, legacyFiles, SHIFTWORK_DIR, shiftworkPath, stateDir } from "./paths.js";
-export { noRunState, openRunState } from "./run-state.js";
-export { buildMergePrompt, buildReviewPrompt, buildShiftPrompt, REVIEWER_PROMPT, WORKER_PROMPT } from "./prompt.js";
-export { decideNext, reviewWhen, runFrontier, shouldDual, shouldReview } from "./runner.js";
+export { noRunState, openRunState, workerLabel } from "./run-state.js";
+export {
+	ADVISOR_PROMPT,
+	ADVISOR_WRAP_UP_PROMPT,
+	buildAdvisorPrompt,
+	buildFocusCallPrompt,
+	buildMergePrompt,
+	buildReviewPrompt,
+	buildShiftPrompt,
+	FOCUS_CALL_PROMPT,
+	FOCUS_WRAP_UP_PROMPT,
+	REVIEWER_PROMPT,
+	WORKER_PROMPT,
+} from "./prompt.js";
+export { decideNext, reviewWhen, runFrontier, shouldDual, shouldReview, ticketSection } from "./runner.js";
 export {
 	GITHUB_LABEL_DEFAULTS,
 	GITHUB_LABELS_IN_REQUIRED,
@@ -184,3 +221,27 @@ export {
 } from "./planner.js";
 export { applyProfileContext, createMeter } from "./meter.js";
 export { classifyError, cooldownMs, DEFAULT_COOLDOWN_MS } from "./classify.js";
+export { parseSkillFrontmatter, skillCatalog } from "./skills.js";
+export {
+	armOf,
+	buildFocus,
+	focusArm,
+	focusInputs,
+	focusLines,
+	focusSummary,
+	formatFocusFile,
+	inSample,
+	matchSkills,
+	mergeFocus,
+	namedPaths,
+	normalizeHead,
+	parseFocusCall,
+	rankDocs,
+	readAdrs,
+	readFocusCache,
+	symbolWords,
+	ticketTerms,
+	validateFocusCall,
+} from "./focus.js";
+export { adviceCalls, adviceTrigger, advisorArm, earlierAdvice, filterAdvice, formatAdviceBlock, parseAdvice, quarantined, sideCallBudget } from "./advice.js";
+export { failureReason } from "./redact.js";

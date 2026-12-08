@@ -44,13 +44,31 @@ async function acquire(path, owner, timeoutMs, stepMs) {
 		// before it writes): it is held. Stale only when the holder's pid is gone; past the timeout
 		// it is taken over too (every guarded write is atomic, so the worst case is one racing update).
 		const stale = held.owner ? !isAlive(held.owner.pid) || Date.now() >= deadline : Date.now() >= deadline;
-		if (stale) {
-			// Take over only the lock we judged: another waiter may already have replaced it.
-			const again = await readLock(path);
-			if (again.missing || again.owner?.token === held.owner?.token) await unlink(path).catch(() => {});
-			continue;
-		}
+		if (stale && (await removeStale(path, held.owner?.token))) continue;
 		await new Promise((resolve) => setTimeout(resolve, stepMs));
+	}
+}
+
+/**
+ * Remove the stale lock we judged, one waiter at a time. "Read it again, then unlink" is two
+ * steps: without the guard file two waiters could both read the stale lock, and the slower one
+ * would then unlink the lock the faster one had just taken — two holders at once. False when
+ * another waiter is at it: the caller looks again after a step.
+ */
+async function removeStale(path, token) {
+	const guard = `${path}.takeover`;
+	if (!(await createExclusive(guard, { pid: process.pid }))) {
+		// A guard is held for two file calls; one whose process is gone would block every takeover.
+		const holder = await readOwner(guard);
+		if (holder && !isAlive(holder.pid)) await unlink(guard).catch(() => {});
+		return false;
+	}
+	try {
+		const again = await readLock(path);
+		if (!again.missing && again.owner?.token === token) await unlink(path).catch(() => {});
+		return true;
+	} finally {
+		await unlink(guard).catch(() => {});
 	}
 }
 
@@ -96,6 +114,19 @@ export async function takeClaim(root, path, owner) {
 		}
 		return createExclusive(path, owner);
 	});
+}
+
+/**
+ * Take the named lock (`lockPath(root, name)`) without waiting: `{ release }`, or null when a
+ * live process holds it. For work only one runner should do at a time and the others should
+ * skip rather than queue for; a lock left by a dead process is taken over like a stale claim.
+ */
+export async function tryLock(root, name, { pid = process.pid } = {}) {
+	const path = lockPath(root, name);
+	await mkdir(dirname(path), { recursive: true });
+	const owner = { pid, token: randomUUID(), at: new Date().toISOString() };
+	if (!(await takeClaim(root, path, owner))) return null;
+	return { path, release: () => release(path, owner) };
 }
 
 /**

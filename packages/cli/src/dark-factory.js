@@ -31,7 +31,10 @@ export const NO_GITHUB_CONFIG_MESSAGE = 'dark-factory needs a "github" block in 
  * `syncIssues` (ticket 04), then a full frontier pass with today's
  * `runFrontier` until it is empty, then — with `github.push` on and a pass that
  * landed commits — `git push origin HEAD` in the main checkout, then sync
- * again. A failed push is caught and retried on the next poll; until one
+ * again. During the pass, the first shift event of each ticket starts a small
+ * sync that reports only work started (the `working` label, the "Work started"
+ * comment): a ticket is `claimed` only while the pass works it, so the syncs
+ * around the pass would never see it. A failed push is caught and retried on the next poll; until one
  * succeeds, the sync's commit comments show short shas, not links (a commit
  * is linked only once the local remote-tracking refs show it on the remote).
  * It stops like the runner does: a STOP file or a signal ends it after the
@@ -120,7 +123,15 @@ export async function darkFactoryRun({
 		// itself (`git branch -r --contains`); a failed `git push` is retried on
 		// every poll until one succeeds.
 		let retryPush = false;
-		const syncOnce = () => syncIssues({ root, github: githubApi, config, tracker, git: runGit });
+		const syncOnce = async (options = {}) => {
+			const result = await syncIssues({ root, github: githubApi, config, tracker, git: runGit, ...options });
+			printSync(result, log);
+			// One issue's sync failing is a failed poll for the wait, never for the other issues.
+			for (const { number, error } of result.failed ?? []) {
+				pollFailed = true;
+				log(`dark-factory: GitHub sync of github#${number} failed: ${oneLine(error)}`);
+			}
+		};
 
 		// A failing gh call is one line in the log, never the end of the watcher:
 		// the poll's other steps still run and the next wait backs off.
@@ -137,22 +148,39 @@ export async function darkFactoryRun({
 		};
 		// An outsider's issue is skipped on every poll; it is printed once per process.
 		const reportedSkips = new Set();
+		// A ticket is `claimed` only while a pass works it — between the sync before the pass and
+		// the one after. So the first shift event of each ticket starts a small sync of its own
+		// (work started, nothing else), in the background and one at a time: the issue shows
+		// `working` and "Work started" while the work is going on, not never.
+		const startedThisPass = new Set();
+		let midPassSync = Promise.resolve();
+		const onShiftEvent = (entry) => {
+			shiftLog?.(entry);
+			const key = entry?.ticket ? `${entry.ticket.feature}/${entry.ticket.number}` : undefined;
+			if (!key || startedThisPass.has(key)) return;
+			startedThisPass.add(key);
+			midPassSync = midPassSync.then(() => ghStep(() => syncOnce({ workStartedOnly: true })));
+		};
 
 		for (;;) {
 			pollFailed = false;
 			await ghStep(async () => {
 				const { imported, skipped } = await importIssues({ root, github: githubApi, config });
-				for (const issue of imported) log(`github#${issue.number} imported: ${issue.title} → ${issue.feature}`);
+				for (const issue of imported) {
+					if (issue.existing) log(`github#${issue.number}: .scratch/${issue.feature} was imported before — kept as it is, nothing written again`);
+					else log(`github#${issue.number} imported: ${issue.title} → ${issue.feature}`);
+				}
 				for (const { number, login } of skipped) {
 					if (reportedSkips.has(number)) continue;
 					reportedSkips.add(number);
 					log(`github#${number} skipped: ${login} is not a collaborator or in github.authors, and no collaborator added the in label`);
 				}
 			});
-			await ghStep(async () => printSync(await syncOnce(), log));
+			await ghStep(() => syncOnce());
 
 			// One frontier pass with today's runner, all features, until the frontier is empty.
 			const before = config.github.push ? await gitHead() : undefined;
+			startedThisPass.clear();
 			const summary = await runFrontierImpl({
 				root,
 				tracker,
@@ -161,9 +189,11 @@ export async function darkFactoryRun({
 				config,
 				workspace,
 				classifyTicket,
-				log: shiftLog,
+				log: onShiftEvent,
 				options: { holdOnNeedsInfo: true },
 			});
+			// The pass is over: let a sync it started finish before the push and the closing sync.
+			await midPassSync;
 			for (const t of summary.resolved) log(`✔ ${t.feature}/${t.number} resolved: ${t.reason}`);
 			for (const t of summary.reopened ?? []) log(`✖ ${t.feature}/${t.number} reopened by review: ${t.reason}`);
 			for (const t of summary.needsInfo) log(`✖ ${t.feature}/${t.number} needs-info: ${t.reason}`);
@@ -187,7 +217,7 @@ export async function darkFactoryRun({
 					}
 				}
 			}
-			await ghStep(async () => printSync(await syncOnce(), log));
+			await ghStep(() => syncOnce());
 
 			if (summary.stoppedReason || stopped()) return 3;
 			if (once) return 0;
@@ -202,7 +232,7 @@ export async function darkFactoryRun({
 }
 
 /** Print one line per sync action (`posted` keys of `syncIssues`). */
-async function printSync({ posted }, log) {
+function printSync({ posted }, log) {
 	for (const p of posted) log(`github#${p.number}: ${describePost(p.key)}`);
 }
 
@@ -218,6 +248,7 @@ function describePost(key) {
 	if (kind === "resolved") return `comment: ticket ${ticket} resolved`;
 	if (kind === "needs-info") return `comment: ticket ${ticket} needs information`;
 	if (kind === "replied") return `comment: a collaborator replied (ticket ${ticket} back to ready)`;
+	if (kind === "follow-up") return `comment: a collaborator's follow-up added to ticket ${ticket}`;
 	return `posted ${key}`;
 }
 

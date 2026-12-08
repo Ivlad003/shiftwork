@@ -42,7 +42,12 @@ export function openRunState(root) {
 	};
 
 	const patchEntry = (pid, patch) =>
-		writeLocked(async (runners) => {
+		writeLocked(async (all) => {
+			// A run that starts sweeps out the runs that are over (finished, or their process gone):
+			// the file holds the runners at work and how the last ones ended, never every run there
+			// ever was — their totals would add up in `summary` for good.
+			const starting = patch.running === true && patch.startedAt !== undefined;
+			const runners = starting ? all.filter((r) => r.pid === pid || (r.running && r.pid && isAlive(r.pid))) : all;
 			const entry = { ...(runners.find((r) => r.pid === pid) ?? { pid }), ...patch, pid, updatedAt: new Date().toISOString() };
 			const next = runners.some((r) => r.pid === pid) ? runners.map((r) => (r.pid === pid ? entry : r)) : [...runners, entry];
 			await writeAtomic(path, `${JSON.stringify({ runners: next }, null, 2)}\n`);
@@ -60,9 +65,11 @@ export function openRunState(root) {
 			await writeAtomic(path, `${JSON.stringify({ runners: next }, null, 2)}\n`);
 		});
 
+	// A write that fails (a full disk, a lock that timed out) is dropped, never the chain:
+	// the next update still runs, so one bad moment can't leave `running: true` there for good.
 	const enqueue = (write) => {
-		queue = queue.then(write);
-		return queue.catch(() => {});
+		queue = queue.then(write).catch(() => {});
+		return queue;
 	};
 
 	return {
@@ -144,6 +151,21 @@ export function openRunState(root) {
 function sameWorker(w, ticket) {
 	if (`${w.ticket?.feature ?? ""}/${w.ticket?.number ?? ""}` !== `${ticket?.feature ?? ""}/${ticket?.number ?? ""}`) return false;
 	return ticket?.dual === undefined || String(w.shift) === String(ticket.dual);
+}
+
+/**
+ * How a run-state worker entry reads in the TUI's Agents tab, `shiftwork status` and the pi
+ * widget: `advisor call` for an advisor call's entry (labelled `advice`) and `focus call` for a
+ * focus call's (labelled `focus`), which take no shift number, so no row calls them a shift;
+ * `shift N · attempt M` for every other entry, `missing` standing in for a number the entry lacks.
+ *
+ * @param {{ shift?: number | string, attempt?: number | string } | null | undefined} w
+ * @param {number | string} [missing]
+ */
+export function workerLabel(w, missing = 1) {
+	if (w?.shift === "advice") return "advisor call";
+	if (w?.shift === "focus") return "focus call";
+	return `shift ${w?.shift ?? missing} · attempt ${w?.attempt ?? missing}`;
 }
 
 /** A run state that keeps nothing, for runs without a root on disk. */

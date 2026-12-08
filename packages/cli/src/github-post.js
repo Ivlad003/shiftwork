@@ -6,6 +6,7 @@
  * - kind only: `working`, `summary`, `done`, `done-label`, `working-removed`
  * - kind + ticket: `started:02`, `resolved:02`
  * - kind + ticket + occurrence: `needs-info:02:1`, `replied:02:1`
+ * - reported by a sync but never recorded: `follow-up:02` (a comment added to a ticket in work)
  */
 
 /** Build one `posted` key. `ticket` and `n` are omitted when not given. */

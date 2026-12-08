@@ -188,12 +188,80 @@ test("the Claude mapper counts an assistant message once across its lines and ig
 	assert.deepEqual(map({ type: "system", subtype: "thinking_tokens" }), []);
 	const first = map(line([{ type: "thinking", thinking: "…" }]));
 	const second = map(line([{ type: "text", text: "hi" }]));
-	assert.deepEqual(first, [
-		{ type: "turn", model: "claude-haiku", usage: { input: 10, output: 3, totalTokens: 13 }, costUsd: 0 },
-		{ type: "context", tokens: 10 },
-	]);
+	assert.deepEqual(first, [{ type: "context", tokens: 10 }]);
 	assert.deepEqual(second, [{ type: "text", text: "hi" }]);
 	assert.deepEqual(map({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), []);
+	// The turn comes when the message is over: here, when the stream is.
+	assert.deepEqual(map.flush(), [{ type: "turn", model: "claude-haiku", usage: { input: 10, output: 3, totalTokens: 13 }, costUsd: 0 }]);
+	assert.deepEqual(map.flush(), []);
+});
+
+test("the recorded run's turns add up to the output tokens of its result, not to the partial counts on the message lines", () => {
+	const map = createClaudeMapper();
+	const turns = recorded.flatMap((line) => map(line)).filter((e) => e.type === "turn");
+	const result = recorded.find((line) => line.type === "result");
+
+	assert.equal(turns.length, 2, "still one turn per message");
+	assert.equal(result.usage.output_tokens, 349);
+	assert.equal(
+		turns.reduce((sum, turn) => sum + turn.usage.output, 0),
+		349,
+		"every line of both messages says output_tokens: 3",
+	);
+	assert.deepEqual(turns.map((turn) => turn.usage.input), [23808, 24252], "the context of each request");
+	assert.equal(turns[1].usage.totalTokens, 24252 + 346);
+	assert.deepEqual(map.flush(), [], "the result closed the last turn");
+});
+
+test("a message's turn takes the highest output count of its lines and is emitted when the next message starts", () => {
+	const map = createClaudeMapper();
+	const line = (id, output, content) => ({ type: "assistant", message: { id, model: "m", content, usage: { input_tokens: 10, output_tokens: output } } });
+	assert.deepEqual(map(line("m1", 2, [{ type: "thinking", thinking: "…" }])), [{ type: "context", tokens: 10 }]);
+	assert.deepEqual(map(line("m1", 40, [{ type: "text", text: "a" }])), [{ type: "text", text: "a" }]);
+	assert.deepEqual(map(line("m2", 5, [{ type: "text", text: "b" }])), [
+		{ type: "turn", model: "m", usage: { input: 10, output: 40, totalTokens: 50 }, costUsd: 0 },
+		{ type: "context", tokens: 10 },
+		{ type: "text", text: "b" },
+	]);
+	// A result without usage: the last turn keeps the count of its own lines.
+	assert.deepEqual(map({ type: "result", subtype: "success", is_error: false, result: "b" }), [
+		{ type: "turn", model: "m", usage: { input: 10, output: 5, totalTokens: 15 }, costUsd: 0 },
+		{ type: "end", stopReason: "stop" },
+	]);
+});
+
+test("a claude that dies before its result still counts the message it sent as a turn", { timeout: 30_000 }, async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "sw-claude-cut-"));
+	const binDir = await mkdtemp(join(tmpdir(), "sw-claude-bin-"));
+	const line = { type: "assistant", message: { id: "m1", model: "m", content: [{ type: "text", text: "working" }], usage: { input_tokens: 10, output_tokens: 4 } } };
+	await writeFile(join(binDir, "claude"), `#!/bin/sh\necho '${JSON.stringify(line)}'\nexit 1\n`);
+	await chmod(join(binDir, "claude"), 0o755);
+	const backend = createClaudeBackend({ command: "claude", env: { PATH: `${binDir}:${process.env.PATH}` } });
+	const shift = await backend.startShift({ cwd, route: { model: "sonnet", skills: { paths: [], preload: [], restricted: false } }, prompt: "p", systemPrompt: "s" });
+	const events = [];
+	for await (const event of shift.events) events.push(event);
+	assert.deepEqual(events.filter((e) => e.type === "turn"), [{ type: "turn", model: "m", usage: { input: 10, output: 4, totalTokens: 14 }, costUsd: 0 }]);
+	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" });
+});
+
+test("a custom command: a path with a space runs, and a missing one is the 'command not found' the runner knows", { timeout: 30_000 }, async () => {
+	const dir = join(await mkdtemp(join(tmpdir(), "sw-claude-space-")), "my tools");
+	await mkdir(dir);
+	await writeFile(join(dir, "claude"), `#!/bin/sh\necho '${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" })}'\n`);
+	await chmod(join(dir, "claude"), 0o755);
+	const run = async (command) => {
+		const cwd = await mkdtemp(join(tmpdir(), "sw-claude-cmd-"));
+		const shift = await createClaudeBackend({ command }).startShift({ cwd, route: { model: "sonnet", skills: { paths: [], preload: [], restricted: false } }, prompt: "p", systemPrompt: "s" });
+		const events = [];
+		for await (const event of shift.events) events.push(event);
+		return events;
+	};
+
+	assert.deepEqual(await run(join(dir, "claude")), [{ type: "end", stopReason: "stop" }]);
+	// The runner cools a backend whose error starts with "<its usual command>: command not found".
+	const missing = await run(join(dir, "no-such-claude"));
+	assert.match(missing.find((e) => e.type === "error").message, /^claude: command not found \(.*my tools\/no-such-claude\)$/);
+	assert.deepEqual(missing.at(-1), { type: "end", stopReason: "error" });
 });
 
 test("a rate-limit warning is not an error: only a blocking status such as rejected is", () => {
@@ -263,4 +331,26 @@ test("the Claude mapper turns tool_use blocks into tool events: the path for fil
 	assert.equal(tool.name, "Bash");
 	assert.equal(tool.input.length, 500, "inputs are truncated to 500 chars");
 	assert.ok(tool.input.startsWith("npm test x"));
+});
+
+test("probe: a healthy run is available although its stream carries a rate_limit_event; a rejected one is not", { timeout: 30_000 }, async () => {
+	const probeWith = async (script) => {
+		const { binDir, cleanup } = await withFakeClaude(script);
+		try {
+			return await createClaudeBackend({ command: "claude", env: { PATH: `${binDir}:${process.env.PATH}` } }).probe("sonnet");
+		} finally {
+			await cleanup();
+		}
+	};
+
+	assert.ok(recorded.some((line) => line.type === "rate_limit_event"), "the recorded healthy run has the event");
+	assert.equal(await probeWith(recorded), true);
+	assert.equal(
+		await probeWith([
+			{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour", resetsAt: Math.floor(Date.now() / 1000) + 3600 } },
+			{ type: "result", subtype: "success", is_error: false, result: "", num_turns: 0 },
+		]),
+		false,
+	);
+	assert.equal(await probeWith([{ type: "result", subtype: "error_during_execution", is_error: true, result: "Claude AI usage limit reached" }]), false);
 });

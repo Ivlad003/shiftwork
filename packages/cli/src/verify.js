@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 
-const TAIL_CHARS = 4000;
+/** The most characters of a command's output a gate result keeps (`outputTail`); `reflect --ab` relies on it to find where the runner's quote of it ends. */
+export const TAIL_CHARS = 4000;
 
 const DEFAULT_TIMEOUT_MIN = 10;
 const running = new Set();

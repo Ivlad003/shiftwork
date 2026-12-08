@@ -1,14 +1,22 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { readFile, rm } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { orderFrontier } from "./index.js";
+import { adviceCalls, adviceTrigger, advisorArm, earlierAdvice, filterAdvice, formatAdviceBlock, parseAdvice, sideCallBudget } from "./advice.js";
 import { classifyError, cooldownMs, isAuthError } from "./classify.js";
+import { DEFAULT_ADVISOR_BUDGET, DEFAULT_FOCUS_BUDGET } from "./config.js";
 import { openCooldowns } from "./cooldowns.js";
+import { buildFocus, focusArm, focusLines, focusSummary, formatFocusFile, mergeFocus, parseFocusCall, readAdrs, readFocusCache, symbolWords, validateFocusCall } from "./focus.js";
 import { applyProfileContext, createMeter } from "./meter.js";
 import { chooseHandoffMode, cooldownKey, liftedFor, parseModelRef, planShift, resolveTicketBudget } from "./planner.js";
-import { buildMergePrompt, buildReviewPrompt, buildShiftPrompt, REVIEWER_PROMPT, REVIEW_WRAP_UP_PROMPT, SOFT_LIMIT_STEER, STOP_STEER, WORKER_PROMPT } from "./prompt.js";
+import { ADVISOR_PROMPT, ADVISOR_WRAP_UP_PROMPT, buildAdvisorPrompt, buildFocusCallPrompt, buildMergePrompt, buildReviewPrompt, buildShiftPrompt, FOCUS_CALL_PROMPT, FOCUS_WRAP_UP_PROMPT, formatDuration, REVIEWER_PROMPT, REVIEW_WRAP_UP_PROMPT, SOFT_LIMIT_STEER, STOP_STEER, WORKER_PROMPT } from "./prompt.js";
 import { matchesGlob } from "./glob.js";
+import { tryLock } from "./lock.js";
 import { noRunState, openRunState } from "./run-state.js";
+import { failureReason } from "./redact.js";
+import { skillCatalog } from "./skills.js";
+import { splitComments } from "./tracker.js";
 
 const NEEDS_INFO = "needs-info";
 const RESOLVED = "resolved";
@@ -58,8 +66,8 @@ export function shouldReview(config, ticket) {
 
 /** A ticket's `**Dual:**` line: yes opts it in, no opts it out, whatever `dual.enabled` says. */
 const DUAL_YES = /^(?:yes|true|on)$/i;
-/** Shift labels with a worker entry of their own beside the ticket's: dual candidates (ADR-0007) and the review. */
-const DUAL_LABEL = /^(?:A|B|merge|review)$/;
+/** Shift labels with a worker entry of their own beside the ticket's: dual candidates (ADR-0007), the review, an advisor call and a focus call. */
+const DUAL_LABEL = /^(?:A|B|merge|review|advice|focus)$/;
 const DUAL_NO = /^(?:no|false|off)$/i;
 
 /** Whether a ticket gets dual shifts (ADR-0007): two worker shifts on two models in two
@@ -76,6 +84,18 @@ export function shouldDual(config, ticket) {
 	if (dual.features?.length && !dual.features.includes(ticket.feature)) return false;
 	if (ticket.type !== undefined && dual.types?.length && !dual.types.includes(ticket.type)) return false;
 	return true;
+}
+
+/** `planShift` for a ticket being worked. The planner throws on a ticket it cannot route at all
+ * (an unknown skill group on its `Skills:` line, a type with no route). That is the ticket's
+ * problem, so it comes back as a stop for the ticket — never an exception that ends the whole
+ * run and leaves the ticket claimed. */
+function planTicketShift(args) {
+	try {
+		return planShift(args);
+	} catch (error) {
+		return { stop: error?.message ?? String(error) };
+	}
 }
 
 /** Ticket types whose whole work is tracker files (new tickets, research.md) under .scratch/. */
@@ -208,7 +228,12 @@ export async function runFrontier({
 	// Models whose provider failed authentication (no API key, a rejected key): skipped by
 	// every ticket for the rest of this run; never written to the cooldown store.
 	const authBlocked = [];
+	// Advisor calls made in this pass (`advisor.maxCallsPerRun`, design §4.8): one object shared by
+	// every worker, reserved before the first await, so parallel workers cannot pass the limit.
+	const advicePass = { calls: 0 };
 	const parallel = options.parallel ?? config.parallel ?? 1;
+	// Workers at once in this run: `once` and a chosen ticket work one ticket however high `parallel` is.
+	const pooled = parallel > 1 && !options.once && !chosen ? parallel : 1;
 	const counts = () => ({ resolved: summary.resolved.length, needsInfo: summary.needsInfo.length, reopened: summary.reopened.length });
 	const recordOutcome = (ticket, outcome) => {
 		if (outcome.action === "resolve") summary.resolved.push({ ...ticket, reason: outcome.reason, review: outcome.review });
@@ -234,6 +259,8 @@ export async function runFrontier({
 				runState: state,
 				slots,
 				authBlocked,
+				advicePass,
+				parallel: pooled,
 			});
 		} finally {
 			// The worker entry is gone once the shift settles: readers see only running shifts.
@@ -431,6 +458,24 @@ export async function runFrontier({
 			// Unfinished only on the last review section's own status line, with no verdict: a
 			// quoted not-finished line in findings is not a status line, so it never re-reviews.
 			if (!reviewUnfinished(text)) continue;
+			// Two runners started together would both resume this review — a before-land one in
+			// the same worktree. A review takes no claim (a claim would rewrite the Status line of a
+			// resolved ticket), so it has a lock of its own: the runner that finds it held leaves the
+			// ticket alone for this run, review and worker shift both.
+			const reviewing = root ? await tryLock(root, `review-${t.feature}-${t.number}`) : { release: async () => {} };
+			if (!reviewing) {
+				seen.add(seenKey(t));
+				continue;
+			}
+			try {
+				await resumeReview(t, text);
+			} finally {
+				await reviewing.release();
+			}
+			if (summary.stoppedReason) return;
+		}
+
+		async function resumeReview(t, text) {
 			// Before-land: the stopped review was judging the ticket's unlanded branch in its
 			// worktree, so the resumed one runs there too, on the branch it left committed. After-land:
 			// the ticket is resolved, and the review reads the landed change in the repo.
@@ -446,6 +491,7 @@ export async function runFrontier({
 				config,
 				clock: time,
 				cooldowns: cooldownStore,
+				classify,
 				log,
 				type: t.type,
 				...(beforeLand
@@ -466,7 +512,7 @@ export async function runFrontier({
 				if (outcome.verdict === "skip") await tracker.appendComment(t, "- Review: not finished (no reviewer free this run)");
 				else summary.stoppedReason ??= "STOP file";
 				seen.add(seenKey(t));
-				continue;
+				return;
 			}
 			if (beforeLand) {
 				// Accept (or a follow-up) on the resumed before-land review: land the branch it just
@@ -499,7 +545,7 @@ export async function runFrontier({
 						summary.needsInfo.push({ ...t, reason: landing.reason ?? "the landing failed; the branch is kept for a human", review: outcome });
 					}
 					await state.update({ summary: counts() });
-					continue;
+					return;
 				}
 				// A reopen on the resumed before-land review: bounded like the worker's own one —
 				// after review.maxRounds reopens a human takes over, the branch kept; before that
@@ -513,7 +559,7 @@ export async function runFrontier({
 						await tracker.setStatus(t, NEEDS_INFO);
 						summary.needsInfo.push({ ...t, reason: `review rejected it ${reopens} times; branch ${branch} kept`, review: outcome });
 						await state.update({ summary: counts() });
-						continue;
+						return;
 					}
 					summary.reopened.push({ ...t, reason: outcome.reason, review: outcome });
 				} else if (outcome.verdict === "none") {
@@ -526,7 +572,6 @@ export async function runFrontier({
 			else if (outcome.verdict === "none") summary.needsInfo.push({ ...t, reason: outcome.reason });
 			else summary.resolved.push({ ...t, reason: outcome.reason, review: outcome });
 			await state.update({ summary: counts() });
-			if (summary.stoppedReason) return;
 		}
 	}
 }
@@ -634,7 +679,7 @@ function countReopenVerdicts(text) {
 	return (text.match(/^- Verdict: reopen\b/gm) ?? []).length;
 }
 
-async function workTicket({ root, ticket, tracker, backend, verify, config, workspace, maxAttempts, log, classify, classifyTicket, clock, cooldowns, runState, slots, authBlocked = [] }) {
+async function workTicket({ root, ticket, tracker, backend, verify, config, workspace, maxAttempts, log, classify, classifyTicket, clock, cooldowns, runState, slots, authBlocked = [], advicePass = { calls: 0 }, parallel = 1 }) {
 	let cwd = root;
 	// Only this ticket's own section: OpenSpec tasks share one .shiftwork.md.
 	const sectionOf = (text) => ticketSection(text, ticket);
@@ -660,8 +705,66 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 	// Provider-limit shifts in a row: past maxLimitRetries the ticket stops instead of looping.
 	const maxLimitRetries = config.maxLimitRetries ?? 10;
 	let limitRetries = 0;
+	// Advisor calls on this ticket (`advisor.maxCalls`, design §4.8): the runner-written advice
+	// headings already in its Comments, since `ticketUsage` starts again at every claim, plus this claim's.
+	const adviceClaim = { calls: adviceCalls(initialText) };
+	// The last advice point's kept notes (arm `on`), pointed at from every worker prompt until a shift
+	// works with them (design §4.4). The claim's own: never read back from Comments.
+	let pendingAdvice = null;
 	const { classification, classificationNote } = await classifyUntyped(ticket, config, classifyTicket);
 	const historyOf = (extra = {}) => ({ previousRoute, exceededKind, ticketUsage, blockedModels: [...blockedModels, ...authBlocked], ...extra });
+	// A plan shift writes tickets' Skills lines: its prompt lists the configured skill groups, read
+	// once per claim. A catalog that cannot be read leaves the prompt as it was without groups.
+	const catalog =
+		ticket.type === "plan" && Object.keys(config.skillGroups ?? {}).length > 0 ? await skillCatalog(config, root).catch(() => undefined) : undefined;
+	// Focus (design §3.1): picked by code once per claim, before the dual round and before the
+	// worktree is prepared, from the root checkout. Null when its arm is off; it never stops the
+	// ticket. Built here without writing; the focus call (§3.14, `focus.call`) may follow, and then
+	// the focus file is written once, when its bytes differ from the file on disk.
+	const claimed = await claimFocus({ root, ticket, tracker, config, classification, catalog, workspace });
+	// A fresh ticket that asks for dual shifts: the focus call runs once, before both candidates.
+	const dualFresh = earlier.length === 0 && !trackerOnly(ticket) && shouldDual(config, { ...ticket, type: undefined });
+	const called = await focusCall({
+		root,
+		ticket,
+		tracker,
+		backend,
+		config,
+		workspace,
+		log,
+		classify,
+		clock,
+		cooldowns,
+		runState,
+		slots,
+		authBlocked,
+		classification,
+		ticketUsage,
+		claimed,
+		shiftNumber,
+		dualFresh,
+		parallel,
+		// Before the call, every guessed cooldown is checked, as before a ticket's first shift; that
+		// shift then does not probe again.
+		probe: async () => {
+			await probeCooldowns({ backend, cooldowns, config, now: clock.now(), force: firstPlan && config.probeBeforeTicket !== false, log: (event) => log({ ticket, attempt, event }) });
+			firstPlan = false;
+		},
+	});
+	// A STOP file during the call ends the claim before the dual round and `workspace.prepare`; an
+	// undo that failed twice ends it at needs-info, the branch kept for a human. `storeFocus` never
+	// runs on these returns, so the focus file is put back as it was before the call (§3.14).
+	if (called?.stop || called?.needsInfo) await putBackFocusFile({ ticket, tracker, claimed });
+	if (called?.stop) {
+		await tracker.setStatus(ticket, READY);
+		return { action: "stop", reason: "STOP file" };
+	}
+	if (called?.needsInfo) {
+		await tracker.setStatus(ticket, NEEDS_INFO);
+		return { action: NEEDS_INFO, reason: called.needsInfo };
+	}
+	const focus = await storeFocus({ root, ticket, tracker, config, claimed, call: called?.record ?? null, token: called?.token });
+	const focusReport = focusReportLines(focus);
 
 	// Dual shifts (ADR-0007): a fresh ticket that asks for them is first worked by two candidates
 	// on two models in two worktrees, then merged. The outcome feeds the loop below: a resolved
@@ -671,8 +774,8 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 	const dualCandidates = /^### Dual — A: /m.test(initialText) ? DUAL_LABELS.map((label) => ({ ...ticket, suffix: label.toLowerCase() })) : [];
 	let preset = null;
 	const dual =
-		earlier.length === 0 && !trackerOnly(ticket) && shouldDual(config, { ...ticket, type: undefined })
-			? await runDualShifts({ root, ticket, tracker, backend, verify, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, classification, classificationNote, ticketUsage, shiftNumber, attempt, maxAttempts, candidates: dualCandidates })
+		dualFresh
+			? await runDualShifts({ root, ticket, tracker, backend, verify, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, classification, classificationNote, ticketUsage, shiftNumber, attempt, maxAttempts, candidates: dualCandidates, focus })
 			: { kind: "skip" };
 	shiftNumber += dual.shifts ?? 0;
 	if (dual.kind === "stop") {
@@ -695,6 +798,35 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 	const dropDualCandidates = async () => {
 		for (const candidate of dualCandidates.splice(0)) if (typeof workspace?.redo === "function") await workspace.redo(candidate);
 	};
+	// An advice point (design §4.1): after a failed gate or frozen-path hit (site a), or at a fresh
+	// handoff (site b). Its kept notes replace the pending advice; an undo that failed twice ends the
+	// claim (the returned `stop` reason).
+	const advise = async (point) => {
+		const advised = await adviseNext({
+			root,
+			ticket,
+			tracker,
+			backend,
+			config,
+			workspace,
+			log,
+			classify,
+			clock,
+			cooldowns,
+			runState,
+			slots,
+			authBlocked,
+			cwd,
+			sectionOf,
+			focus,
+			ticketUsage,
+			adviceClaim,
+			advicePass,
+			...point,
+		});
+		if (advised.pending !== undefined) pendingAdvice = advised.pending;
+		return advised.stop;
+	};
 
 	for (;;) {
 		if (checkStop(root)) {
@@ -706,7 +838,11 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 		preset = null;
 		let route;
 		let shift;
-		const getDiffStat = workspace ? () => workspace.diffStat(ticket) : undefined;
+		// The pending advice this shift's prompt carried, for its report's `- Advice: shown` line.
+		let shownAdvice = null;
+		// A plan or research ticket writes tracker files under .scratch/, which the worktree's diff
+		// stat leaves out: measured by it, every turn of such a shift would count as a stall.
+		const getDiffStat = workspace && !trackerOnly(ticket) ? () => workspace.diffStat(ticket) : undefined;
 		if (fromDual) {
 			route = fromDual.route;
 			shift = fromDual.shift;
@@ -717,7 +853,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			firstPlan = false;
 			const activeCooldowns = await cooldowns.active(now);
 			// A provider at its concurrency cap is skipped like a cooling one, but no cooldown is written.
-			const plan = planShift({
+			const plan = planTicketShift({
 				ticket,
 				config,
 				classification,
@@ -762,7 +898,9 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 				await clock.sleep(WAIT_STEP_MS);
 				continue;
 			}
-			const prompt = buildShiftPrompt(ticket, { root, attempt, absolute: cwd !== root, reopenedByReview, frozen: frozenOf(config, ticket) });
+			shownAdvice = pendingAdvice;
+			// Focus lines are filtered by this shift's route: a handoff can change the tier.
+			const prompt = buildShiftPrompt(ticket, { root, attempt, absolute: cwd !== root, reopenedByReview, frozen: frozenOf(config, ticket), catalog, ...focusPrompt(focus, route, root), ...(shownAdvice ? { advice: shownAdvice } : {}) });
 			const softLimitPct = config.softLimitPct ?? 80;
 			const publish = await publishShift(runState ?? noRunState(), { ticket, attempt, shift: shiftNumber, route });
 			try {
@@ -782,7 +920,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 						// Planned while this shift holds its own slot, so a same-provider in-place
 						// swap can look busy at a cap of 1; that only skips to another provider.
 						planHandoff: (kind, fromRoute) =>
-							planShift({
+							planTicketShift({
 								ticket,
 								config,
 								classification,
@@ -831,6 +969,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 						decision: { action: "stop", reason: "STOP file" },
 						classificationNote,
 						ticketUsage,
+						extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)],
 					}),
 					...notes,
 				].join("\n"),
@@ -852,7 +991,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 				await tracker.addBlocker(ticket, research.number);
 				const notes = workspace ? [`- Branch kept: ${(await workspace.keep(ticket)).branch}`] : [];
 				const decision = { action: "needs-research", reason: `${reason} → ${ticket.feature}/${research.number}` };
-				await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision, classificationNote, ticketUsage }), ...notes].join("\n"));
+				await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
 				await tracker.setStatus(ticket, READY);
 				return { action: "needs-research", reason, research };
 			}
@@ -866,7 +1005,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			await tracker.appendComment(
 				ticket,
 				[
-					shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision: { action: "retry", reason: "auth error" }, classificationNote, ticketUsage }),
+					shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision: { action: "retry", reason: "auth error" }, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }),
 					`- Auth error: ${route.provider} — ${shift.error}; its models are skipped for this run, continuing without counting an attempt`,
 				].join("\n"),
 			);
@@ -887,7 +1026,9 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 		if (limit) await cooldowns.add(provider, until, limit.kind, { at: clock.now(), exact: Boolean(resetAt) });
 		// The limit may have hit after the work was done: if the gate passes, the ticket is resolved.
 		// With nothing changed, nobody worked the ticket yet: hand it on instead of judging the gate.
-		const workedBeforeLimit = limit && (!workspace?.hasChanges || (await workspace.hasChanges(ticket)));
+		// Without a worktree there is no diff to ask; a shift cut off before its first turn ended
+		// did nothing either way, and a gate that was green already must not resolve the ticket.
+		const workedBeforeLimit = limit && (workspace?.hasChanges ? await workspace.hasChanges(ticket) : shift.turns > 0);
 		// A plan or research ticket's gate checks tracker files (`tickets check`, `test -s …/research.md`):
 		// the tracker's copy in the repo, never the worktree's stale copy of .scratch/.
 		const gateCwd = trackerOnly(ticket) ? root : cwd;
@@ -914,6 +1055,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 						decision: capped ? { action: NEEDS_INFO, reason } : { action: "retry", reason: `provider ${limit.kind} limit` },
 						classificationNote,
 						ticketUsage,
+						extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)],
 					}),
 					...notes,
 				].join("\n"),
@@ -926,6 +1068,9 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			continue;
 		}
 		limitRetries = 0;
+		// A shift that worked, past the auth and provider-limit paths, has had the advice: later
+		// prompts no longer carry it. One that died on a 429 or a rejected key did no work (design §4.4).
+		if (shift.turns > 0) pendingAdvice = null;
 
 		const hasVerify = ticket.verify.length > 0;
 		// A handed-off shift may already have finished the work: the gate decides either way.
@@ -993,7 +1138,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			// Planned with the same inputs as the next shift's real plan, so the note names the
 			// model that runs next — never a cooling or full one. A wait or a stop names none.
 			const handoffNow = clock.now();
-			const planned = planShift({
+			const planned = planTicketShift({
 				ticket,
 				config,
 				classification,
@@ -1049,7 +1194,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 		const reported = beforeLand && decision.action === "resolve" ? { ...decision, reviewNext: true } : decision;
 		// A dual round's shifts are reported already (candidates, merge, the `### Dual` block): only its notes follow.
 		if (!fromDual) {
-			await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult, decision: reported, classificationNote, ticketUsage }), ...notes].join("\n"));
+			await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult, decision: reported, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
 			shiftNumber++;
 		} else if (notes.length) await tracker.appendComment(ticket, notes.join("\n"));
 
@@ -1080,6 +1225,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 					config,
 					clock,
 					cooldowns,
+					classify,
 					log,
 					type: route.type,
 					cwd,
@@ -1172,6 +1318,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 					config,
 					clock,
 					cooldowns,
+					classify,
 					log,
 					type: route.type,
 					landed: landedMessage,
@@ -1204,10 +1351,33 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 				await tracker.setStatus(ticket, NEEDS_INFO);
 				return { action: NEEDS_INFO, reason: `ticket budget exhausted: ${remainingTicket.reason}` };
 			}
+			// Advice point (design §4.1, site b): a fresh handoff of a kind that is an advice point
+			// (`verifyFailed`, `stallTurns`, or a budget kind), when `advisor.on` names it. The shift report
+			// and the handoff note are in the ticket already, so the advisor reads both.
+			const trigger = adviceTrigger(freshHandoff.kind);
+			if (trigger) {
+				const failed = verifyResult && !verifyResult.ok ? (verifyResult.results?.find((r) => r.code !== 0) ?? null) : null;
+				const stop = await advise({
+					trigger,
+					reason: handoffAdviceReason(freshHandoff, failed),
+					failing: failed?.outputTail,
+					route,
+					shift,
+					afterShift: shiftNumber - 1,
+					// The route planned for the next shift: the ticket budget is weighed for it, and
+					// without one (the next pass waits or stops) there is no shift to advise yet.
+					nextRoute,
+				});
+				if (stop) {
+					await tracker.setStatus(ticket, NEEDS_INFO);
+					return { action: NEEDS_INFO, reason: stop };
+				}
+			}
 			continue;
 		}
 
-		if ((verifyResult && !verifyResult.ok) || frozenHit.length) {
+		const failedAttempt = Boolean((verifyResult && !verifyResult.ok) || frozenHit.length);
+		if (failedAttempt) {
 			lastVerifyFailure = verifyResult?.ok ? null : (verifyResult.results?.find((r) => r.code !== 0) ?? null);
 			attempt++;
 			previousRoute = undefined;
@@ -1218,7 +1388,60 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			await tracker.setStatus(ticket, READY);
 			return { action: "stop", reason: "STOP file" };
 		}
+
+		// Advice point (design §4.1, site a): a failed gate or a frozen-path hit, and the runner is
+		// about to start the next attempt. Its shift report is in the ticket already.
+		if (failedAttempt) {
+			// The ticket budget is weighed for the route the next attempt starts on, planned with the
+			// inputs the loop's top will plan it with. The reset above sends it back to the routed tier,
+			// which need not be the tier (nor share the `unlimited` lists) an escalation reached for the
+			// shift that failed. A plan that waits names no model yet: it is weighed as a route without
+			// one, which only the top-level `unlimited` list lifts (`liftedFor`). A plan that stops means
+			// no next attempt: the loop's top ends the claim with the same stop (blocked models only
+			// grow), so there is no shift to advise (design §4.1) and no call is made. Planned only
+			// when a call can follow: with the advisor off, a failed attempt reads no more than before.
+			const planNext = async () => {
+				const nextNow = clock.now();
+				const next = planTicketShift({
+					ticket,
+					config,
+					classification,
+					history: historyOf(),
+					cooldowns: await cooldowns.active(nextNow),
+					now: nextNow,
+					fullProviders: slots ? slots.fullProviders() : [],
+				});
+				return next.stop ? undefined : next.model ? { ...next, backend: backend.name } : {};
+			};
+			const stop = await advise({
+				trigger: "verifyFailed",
+				reason: frozenHit.length ? { kind: "frozen", files: frozenHit } : { kind: "verifyFailed", cmd: lastVerifyFailure?.cmd, code: lastVerifyFailure?.code },
+				failing: frozenHit.length ? undefined : lastVerifyFailure?.outputTail,
+				route,
+				shift,
+				afterShift: shiftNumber - 1,
+				nextRoute: planNext,
+			});
+			if (stop) {
+				await tracker.setStatus(ticket, NEEDS_INFO);
+				return { action: NEEDS_INFO, reason: stop };
+			}
+		}
 	}
+}
+
+/** The meter's numbers in a limit's reason: `budget.<kind> (<current> / <limit>)`, or its soft form. */
+const METER_REASON = /^budget\.\w+(?: soft limit)? \((\S+) \/ (\S+)\)$/;
+
+/**
+ * "Why the last shift ended" for an advisor call at a fresh handoff (design §4.2): the failed gate
+ * of a `verifyFailed` handoff; otherwise the handoff's kind with the meter's current value and limit,
+ * read from its reason when it has them (an agent's own handoff note has none).
+ */
+function handoffAdviceReason(handoff, failed) {
+	if (handoff.kind === "verifyFailed") return { kind: "verifyFailed", cmd: failed?.cmd, code: failed?.code };
+	const numbers = METER_REASON.exec(String(handoff.reason ?? ""));
+	return numbers ? { kind: handoff.kind, current: numbers[1], limit: numbers[2] } : { kind: handoff.kind };
 }
 
 const DUAL_LABELS = ["A", "B"];
@@ -1254,9 +1477,14 @@ async function runDualShifts(ctx) {
 	const remaining = remainingTicketBudget(ticket, config, ticketUsage, routes[0]);
 	if (remaining.exhausted) return { kind: "skip" };
 
-	const results = await Promise.all(
+	// Both candidates settle before anything is decided: when one throws, the other's agent is
+	// not left running in its worktree behind a run that has already failed.
+	const runs = await Promise.allSettled(
 		routes.map((route, i) => runDualCandidate({ ...ctx, route, label: DUAL_LABELS[i], candidate: { ...ticket, suffix: DUAL_LABELS[i].toLowerCase() } })),
 	);
+	const thrown = runs.find((r) => r.status === "rejected");
+	if (thrown) throw thrown.reason;
+	const results = runs.map((r) => r.value);
 	for (const r of results) if (!candidates.some((c) => c.suffix === r.candidate.suffix)) candidates.push(r.candidate);
 	let number = ctx.shiftNumber;
 	const reports = [];
@@ -1272,6 +1500,7 @@ async function runDualShifts(ctx) {
 				decision: { action: "dual", reason: `dual candidate ${r.label} on ${r.branch}${r.verifyResult?.ok && !r.changed ? " (gate passed with nothing changed)" : ""}` },
 				classificationNote: ctx.classificationNote,
 				ticketUsage,
+				extra: [...skillsLines(r.route), ...focusReportLines(ctx.focus)],
 			}),
 		);
 	}
@@ -1329,12 +1558,17 @@ async function runDualShifts(ctx) {
 		getDiffStat: () => workspace.diffStat(ticket),
 		logAs: "merge",
 	});
+	if (!merge.shift) {
+		// The runner stopped while the merge shift waited for a provider slot: no shift ran.
+		await summary("stopped before it started", [`- Candidates kept: ${branches}`]);
+		return { kind: "stop", shifts: shifts() };
+	}
 	accumulateUsage(ticketUsage, merge.shift);
 	const stopped = merge.shift.handoff?.kind === "stop";
 	const mergeGate = !stopped && merge.shift.needsInfo === null ? await ctx.verify(ticket.verify, cwd) : null;
 	await tracker.appendComment(
 		ticket,
-		shiftReport({ number: number++, route: mergeRoute, shift: merge.shift, verifyResult: mergeGate, decision: { action: "dual", reason: `dual merge of ${results.map((r) => r.label).join(" and ")} from ${best.branch}` }, classificationNote: ctx.classificationNote, ticketUsage }),
+		shiftReport({ number: number++, route: mergeRoute, shift: merge.shift, verifyResult: mergeGate, decision: { action: "dual", reason: `dual merge of ${results.map((r) => r.label).join(" and ")} from ${best.branch}` }, classificationNote: ctx.classificationNote, ticketUsage, extra: skillsLines(mergeRoute) }),
 	);
 	const mergeName = `${mergeRoute.backend} ${mergeRoute.model} (${mergeRoute.thinking})`;
 	if (stopped) {
@@ -1455,7 +1689,8 @@ async function runDualCandidate(ctx) {
 	const { shift } = await runDualShift({
 		...ctx,
 		cwd,
-		prompt: buildShiftPrompt(ticket, { root, attempt, absolute: true, dual: label, frozen: frozenOf(ctx.config, ticket) }),
+		// The claim's focus, the same for both candidates, filtered by each candidate's route.
+		prompt: buildShiftPrompt(ticket, { root, attempt, absolute: true, dual: label, frozen: frozenOf(ctx.config, ticket), ...focusPrompt(ctx.focus, route, root) }),
 		getDiffStat: () => workspace.diffStat(candidate),
 		logAs: label,
 	});
@@ -1526,6 +1761,9 @@ async function runDualShift({ root, ticket, backend, config, route, cwd, prompt,
  * A review that ends without a valid verdict (an unknown verdict word counts as none)
  * is retried once, in a fresh context, on the next model of the review tier's chain;
  * a second miss is no silent accept — the ticket goes to needs-info for a human.
+ * A review shift that died on its provider (a limit, a missing backend, a rejected key) judged
+ * nothing: the provider cools, or is skipped for the run, as after a worker shift, and the
+ * retry is planned again around it; with no reviewer left the review is not run (`skip`).
  * A review stopped by the runner stopping (a STOP file or a signal) is none of that:
  * not a missing verdict, so no retry and no needs-info — the ticket stays as it is
  * (after-land: resolved, the landed commit kept; before-land: the caller keeps the
@@ -1535,51 +1773,64 @@ async function runDualShift({ root, ticket, backend, config, route, cwd, prompt,
  * ticket's last `- Landed:` line (`landed`), since `git log -3` no longer has to reach it.
  * @returns {Promise<{ verdict: "accept" | "reopen" | "follow-up" | "none" | "skip" | "stopped", reason: string, warnings?: string[], followUp?: object }>}
  */
-async function runReviewShift({ root, ticket, tracker, backend, verify, config, clock, cooldowns, log, type, landed, slots, cwd, target, deferFollowUp = false, resumed = false, authBlocked = [], runState }) {
+async function runReviewShift({ root, ticket, tracker, backend, verify, config, clock, cooldowns, log, type, landed, slots, cwd, target, deferFollowUp = false, resumed = false, authBlocked = [], runState, classify = classifyError }) {
 	const review = config.review;
-	const now = clock.now();
 	// Plan on the review tier as if the ticket were untyped and unrouted: the review is its own job.
-	const plan = planShift({
-		ticket: { ...ticket, type: undefined, model: undefined, skills: [], budget: undefined },
-		config: { ...config, routing: {}, defaultTier: review.tier },
-		history: authBlocked.length ? { blockedModels: [...authBlocked] } : {},
-		cooldowns: await cooldowns.active(now),
-		now,
-		fullProviders: slots ? slots.fullProviders() : [],
-	});
-	const why =
-		plan.wait
-			? `every ${review.tier} model is cooling until ${new Date(plan.wait).toISOString()}`
-			: (plan.stop ?? `no ${review.tier} model available`);
-	if (!plan.model) {
-		await tracker.appendComment(ticket, `### Review\n- Not run: ${why}`);
-		return { verdict: "skip", reason: why };
-	}
 	// The review's own budget: ticket, tier and model budgets never cap it, and no
 	// `unlimited` list lifts it — only `review.budget` itself does.
-	const route = { ...plan, budget: review.budget };
+	const planReview = async () => {
+		const now = clock.now();
+		const plan = planTicketShift({
+			ticket: { ...ticket, type: undefined, model: undefined, skills: [], budget: undefined },
+			config: { ...config, routing: {}, defaultTier: review.tier },
+			history: authBlocked.length ? { blockedModels: [...authBlocked] } : {},
+			cooldowns: await cooldowns.active(now),
+			now,
+			fullProviders: slots ? slots.fullProviders() : [],
+		});
+		if (plan.model) return { route: { ...plan, budget: review.budget } };
+		return { why: plan.wait ? `every ${review.tier} model is cooling until ${new Date(plan.wait).toISOString()}` : (plan.stop ?? `no ${review.tier} model available`) };
+	};
+	const notRun = async (why) => {
+		await tracker.appendComment(ticket, `### Review\n- Not run: ${why}`);
+		return { verdict: "skip", reason: why };
+	};
+	// A review shift that died on its provider (a limit, a missing backend, a rejected key) judged
+	// nothing: the provider cools, or is skipped for the run, exactly as after a worker shift.
+	const providerDown = (shift, shiftRoute) => providerFailure({ shift, route: shiftRoute, ticket, config, classify, clock, cooldowns, authBlocked });
+
+	const planned = await planReview();
+	if (!planned.route) return notRun(planned.why);
+	const route = planned.route;
 
 	const first = await runOneReviewShift({ root, ticket, backend, config, route, landed, log, slots, cwd, target, resumed, runState });
-	if (first.notRun) {
-		await tracker.appendComment(ticket, `### Review\n- Not run: ${first.notRun}`);
-		return { verdict: "skip", reason: first.notRun };
-	}
+	if (first.notRun) return notRun(first.notRun);
 
 	const warnings = [];
 	let outcome = reviewVerdict(route, first.shift);
 	let finalShift = first.shift;
 	let retryRoute = undefined;
+	const firstDown = await providerDown(first.shift, route);
 	// A stopped review is not a review without a verdict: no retry on the next model.
 	if (!outcome.verdict && !reviewStopped(first.shift)) {
-		// No verdict is not accept: once more, in a fresh context, on the next model of the chain.
+		// No verdict is not accept: once more, in a fresh context, on the next model of the chain —
+		// planned again when the provider is what failed, so the retry goes around it. With no
+		// other reviewer free the review was not run: owed to a later run, not a needs-info.
 		warnings.push(outcome.why);
-		retryRoute = nextReviewRoute(route, config, review);
+		if (firstDown) {
+			const again = await planReview();
+			if (!again.route) return notRun(`${firstDown}; ${again.why}`);
+			retryRoute = again.route;
+		} else retryRoute = nextReviewRoute(route, config, review);
 		const second = await runOneReviewShift({ root, ticket, backend, config, route: retryRoute, landed, log, slots, cwd, target, resumed, runState });
-		finalShift = second.shift ?? finalShift;
-		outcome = second.notRun
-			? { verdict: null, reason: null, why: `${retryRoute.model}: ${second.notRun}` }
-			: reviewVerdict(retryRoute, second.shift);
+		// The retry could not start (its provider is at its concurrency cap): one shift without a
+		// verdict is not two. The review is owed to a later run, as when no reviewer is free.
+		if (second.notRun) return notRun(`${outcome.why}; no second review shift on ${retryRoute.model}: ${second.notRun}`);
+		finalShift = second.shift;
+		outcome = reviewVerdict(retryRoute, second.shift);
 		if (!outcome.verdict) warnings.push(outcome.why);
+		const secondDown = await providerDown(second.shift, retryRoute);
+		if (!outcome.verdict && secondDown && !reviewStopped(second.shift)) return notRun(firstDown ? `${firstDown}; ${secondDown}` : secondDown);
 	}
 	// The runner stopped before the review gave a verdict (a STOP file, or a signal that wrote one):
 	// no silent accept either — but no retry and no needs-info. The ticket stays as it is,
@@ -1622,8 +1873,33 @@ async function runReviewShift({ root, ticket, tracker, backend, verify, config, 
 	return { verdict, reason, warnings, followUp };
 }
 
-/** Run one review shift on `route`: its own provider slot, the reviewer prompt, no handoffs, the wrap-up steer at its soft limit.
- * `cwd` is where the review runs — the ticket's worktree for a before-land review, else the repo. */
+/**
+ * What a shift's error says about its provider. A provider limit cools the provider (a `:free`
+ * model: only itself) until the limit's reset time, or for the kind's default cooldown; a
+ * backend that is not there cools like a usage limit; a rejected or missing key puts the
+ * provider's models on `authBlocked` for the rest of the run. Returns one line saying what was
+ * done, or null when the shift had no error or the error is not about the provider.
+ */
+async function providerFailure({ shift, route, ticket, config, classify, clock, cooldowns, authBlocked }) {
+	if (!shift?.error) return null;
+	const unavailable = isBackendUnavailable(shift.error, route);
+	if (!unavailable && isAuthError(shift.error, shift.errorKind)) {
+		for (const ref of modelsOfProvider(config, route, ticket)) if (!authBlocked.includes(ref)) authBlocked.push(ref);
+		return `auth error on ${route.provider} (its models are skipped for this run)`;
+	}
+	const now = clock.now();
+	const limit = classify(shift.error, shift.errorHeaders, now) ?? (unavailable ? { kind: "usage" } : null);
+	if (!limit) return null;
+	const provider = route.model && String(route.model).endsWith(":free") ? cooldownKey(route.model) : route.provider;
+	// A reset time at or before now is no reset time: the kind's default cooldown applies.
+	const resetAt = limit.resetAt && new Date(limit.resetAt).getTime() > now.getTime() ? limit.resetAt : undefined;
+	const until = resetAt ?? new Date(now.getTime() + cooldownMs(config, limit.kind));
+	await cooldowns.add(provider, until, limit.kind, { at: now, exact: Boolean(resetAt) });
+	return `provider ${limit.kind} limit on ${provider}, cooling until ${new Date(until).toISOString()}`;
+}
+
+/** Run one review shift on `route`: its own provider slot, the reviewer prompt, no handoffs, the wrap-up steer at its soft limit
+ * and on a STOP file. `cwd` is where the review runs — the ticket's worktree for a before-land review, else the repo. */
 async function runOneReviewShift({ root, ticket, backend, config, route, landed, log, slots, cwd, target, resumed, runState }) {
 	const releaseSlot = slots ? slots.acquire(route.provider) : undefined;
 	if (slots && !releaseSlot) return { notRun: `${route.provider} is at its concurrency cap` };
@@ -1642,8 +1918,10 @@ async function runOneReviewShift({ root, ticket, backend, config, route, landed,
 				ticketPath: ticket.path,
 				// A review is one shift: no handoffs, no in-place swaps.
 				maxHandoffs: 0,
-				// At its soft limit a review wraps up and gives its verdict; it never gets the worker handoff prompt.
+				// At its soft limit and on a STOP file a review wraps up and gives its verdict; it never gets
+				// the worker's handoff request, which asks for a `### Handoff` note in the ticket (design §4.6).
 				softLimitSteer: REVIEW_WRAP_UP_PROMPT,
+				stopSteer: REVIEW_WRAP_UP_PROMPT,
 			},
 			(event) => {
 				log({ ticket, attempt: "review", event });
@@ -1655,6 +1933,373 @@ async function runOneReviewShift({ root, ticket, backend, config, route, landed,
 		releaseSlot?.();
 		await runState?.removeWorker({ ...ticket, dual: "review" });
 	}
+}
+
+/** The advisor's settings when a raw `advisor` block leaves them out; a validated block has every one. */
+const ADVISOR_ON_DEFAULT = ["verifyFailed", "stallTurns"];
+const ADVISOR_MAX_CALLS = 3;
+const ADVISOR_MAX_CALLS_PER_RUN = 20;
+/** The most characters of the branch diff an advisor prompt is given (design §4.2). */
+const ADVISOR_DIFF_CHARS = 8000;
+
+/**
+ * An advice point (design §4.1, §4.3): maybe one advisor call, which leaves an `### Advice` block in
+ * the ticket's Comments. The advisor fails open: whatever goes wrong, the next shift starts as it
+ * would have. The one exception is an undo that fails twice, which ends the claim (`stop`).
+ *
+ * Checked first, before anything is awaited: the arm (`off` writes nothing; plan and research tickets
+ * and the `types` / `features` filters are off), `advisor.on` and a STOP file (nothing written either);
+ * then the guard's methods, `maxCalls` (`adviceClaim`) and `maxCallsPerRun` (`advicePass`), which
+ * write `- Not run:`; then the control arm, which writes its block and makes no call. An `on` or
+ * `shadow` call is reserved in both counters in that same stretch of code, and given back when it
+ * never reaches `startShift` (no route, no next shift planned, ticket budget too low, provider slot
+ * full, commit failed, ticket files not kept, a step before the call threw).
+ *
+ * `trigger` is the advice point's `advisor.on` name; `nextRoute` the route about to run next, which
+ * the ticket budget is weighed for: after a failed gate (site a), a function that plans the next
+ * attempt as the loop's top will plan it (a route without a model when that plan waits; none when
+ * it stops), called only once the checks above say a call can follow, so an advice point that makes
+ * no call (the advisor off, the default) costs the claim nothing; at a fresh handoff (site b), the
+ * planned route, where none means the next pass waits or stops. No `nextRoute` means no next shift
+ * to advise: `- Not run: no next shift planned`.
+ *
+ * `route` and `shift` are the shift that just failed. After an in-place swap (pi) its work was last
+ * done by the swap's target: that model is the "last worker model" the advisor's route blocks and
+ * the prompt names.
+ *
+ * The call: `planAdvisor`'s route with `sideCallBudget`'s budget, its own provider slot, a run-state
+ * entry of its own (`advice`), then the guard: commit the branch, pin its HEAD, keep the ticket's
+ * files; `runShift` in the worktree with `ADVISOR_PROMPT`; then restore the ticket (a ticket edit
+ * drops the notes), rewind the branch to the pin and discard the worktree's changes, each step run
+ * once more after a throw. A step that needed that second run may have done part of its work before
+ * it threw: a restore then drops the notes, a rewind is reported as a moved branch. Its usage counts
+ * in `ticketUsage`.
+ *
+ * `pending` is the advice the next worker prompts point at: the kept notes of an `on` call, or null
+ * after a call that kept none (or one in the shadow arm); absent when no call ran, which leaves the
+ * pending advice as it was.
+ *
+ * @returns {Promise<{ pending?: null | { shift: number, notes: number, critical: number, target?: string }, stop?: string }>}
+ */
+async function adviseNext(ctx) {
+	const { root, ticket, tracker, config, workspace, adviceClaim, advicePass, trigger, route, afterShift } = ctx;
+	// A plan or research ticket by its own Type, whatever it was routed as (routing may have no entry for it).
+	if (trackerOnly(ticket)) return {};
+	const arm = advisorArm(config, ticket, route?.type ?? ticket.type ?? config.defaultType);
+	if (arm.arm === "off") return {};
+	const settings = config.advisor && typeof config.advisor === "object" ? config.advisor : {};
+	if (!(settings.on ?? ADVISOR_ON_DEFAULT).includes(trigger)) return {};
+	if (checkStop(root)) return {};
+	const block = (options) => formatAdviceBlock({ shift: afterShift, trigger, arm, ...options });
+	const notRun = async (why) => {
+		await tracker.appendComment(ticket, block({ notRun: why }));
+		return {};
+	};
+	// "A workspace exists" is not enough: the guard needs every one of its methods.
+	if (!canUndoAdvice(workspace, tracker)) return notRun("cannot undo the advisor's changes here");
+	const maxCalls = settings.maxCalls ?? ADVISOR_MAX_CALLS;
+	if (adviceClaim.calls >= maxCalls) return notRun(`${plural(adviceClaim.calls, "advisor call")} on this ticket`);
+	const maxCallsPerRun = settings.maxCallsPerRun ?? ADVISOR_MAX_CALLS_PER_RUN;
+	if (advicePass.calls >= maxCallsPerRun) return notRun(`${plural(advicePass.calls, "advisor call")} in this pass`);
+	// Control is decided last, so it is recorded at the same advice points where `on` would call.
+	if (arm.arm === "control") {
+		await tracker.appendComment(ticket, block({}));
+		return {};
+	}
+	// Reserved before the first await: parallel workers share `advicePass`, and code with no await
+	// in it runs to its end, so two of them cannot both take the last call.
+	adviceClaim.calls++;
+	advicePass.calls++;
+	let reserved = true;
+	const giveBack = () => {
+		if (!reserved) return;
+		reserved = false;
+		adviceClaim.calls--;
+		advicePass.calls--;
+	};
+	return runAdvisorCall({ ...ctx, arm, settings, block, notRun, giveBack });
+}
+
+/**
+ * The call of an advice point, once reserved (see `adviseNext`): route, budget, slot, guard, call,
+ * undo, then the `### Advice` block. Undo failures end the claim (`stop`); everything else is
+ * written as a block and the next shift starts.
+ */
+async function runAdvisorCall(ctx) {
+	const { root, ticket, tracker, backend, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, cwd, sectionOf, focus, ticketUsage } = ctx;
+	const { arm, settings, block, notRun, giveBack, trigger, reason, failing, route, shift, afterShift } = ctx;
+	// The model that did the failed work: after an in-place swap, the last swap's target.
+	const worked = shift?.handoffs?.length ? shift.handoffs[shift.handoffs.length - 1].to : route;
+	let planned;
+	try {
+		planned = await planAdvisor({ ticket, config, tier: settings.tier, authBlocked, lastModel: worked?.ref ?? worked?.model, cooldowns, clock, slots });
+	} catch (error) {
+		planned = { why: `no route: ${oneLineError(error)}` };
+	}
+	if (!planned.route) {
+		giveBack();
+		return notRun(planned.why);
+	}
+	// After a failed gate (site a) the next attempt is planned only now, once a call can follow.
+	let nextRoute;
+	try {
+		nextRoute = typeof ctx.nextRoute === "function" ? await ctx.nextRoute() : ctx.nextRoute;
+	} catch (error) {
+		giveBack();
+		return notRun(`no next shift planned: ${oneLineError(error)}`);
+	}
+	// No next shift planned (design §4.1): a fresh handoff whose plan named no model (the next pass
+	// waits or stops), or a failed gate whose next attempt's plan stops. Either way there is no
+	// shift to advise yet.
+	if (!nextRoute) {
+		giveBack();
+		return notRun("no next shift planned");
+	}
+	// The call may never use what the advised shift needs of the ticket budget (design §4.1).
+	const fit = sideCallBudget(settings.budget ?? DEFAULT_ADVISOR_BUDGET, resolveTicketBudget(ticket, config), ticketUsage, liftedFor(nextRoute, config));
+	if (!fit.ok) {
+		giveBack();
+		return notRun(fit.reason);
+	}
+	const callRoute = { ...planned.route, budget: fit.budget };
+	const releaseSlot = slots ? slots.acquire(callRoute.provider) : undefined;
+	if (slots && !releaseSlot) {
+		giveBack();
+		return notRun(`${callRoute.provider} at its concurrency limit`);
+	}
+
+	// The guard, before the call: the worker's work committed on the branch, its HEAD pinned, the
+	// ticket's files kept. `commit` returns only a boolean, so the pin is read separately.
+	let pin;
+	let snapshot;
+	try {
+		await workspace.commit(ticket);
+		pin = await workspace.head(ticket);
+	} catch (error) {
+		releaseSlot?.();
+		giveBack();
+		return notRun(`commit failed: ${oneLineError(error)}`);
+	}
+	try {
+		snapshot = await tracker.snapshotTicket(ticket);
+	} catch (error) {
+		releaseSlot?.();
+		giveBack();
+		return notRun(`cannot keep the ticket's files: ${oneLineError(error)}`);
+	}
+
+	let call = null;
+	let thrown = null;
+	let started = false;
+	let target;
+	let earlier = [];
+	try {
+		// The facts the runner saw, so a call needs few tool calls (design §4.2). Each one is optional.
+		const text = sectionOf(await readFile(ticket.path, "utf8"));
+		earlier = earlierAdvice(text);
+		const head = typeof tracker.ticketHead === "function" ? await optional(() => tracker.ticketHead(ticket)) : splitComments(text).head;
+		target = typeof workspace.target === "function" ? await optional(() => workspace.target(ticket)) : undefined;
+		const diff = typeof workspace.diffText === "function" ? await optional(() => workspace.diffText(ticket, { maxChars: ADVISOR_DIFF_CHARS })) : undefined;
+		// Absolute paths: `root` may be relative to the process, and the call runs in the worktree.
+		const prompt = buildAdvisorPrompt(
+			{ ...ticket, path: resolve(ticket.path), ...(ticket.specPath ? { specPath: resolve(ticket.specPath) } : {}) },
+			{
+				root: resolve(root),
+				head,
+				// Only the `on` focus arm reaches a prompt (§3.1): shadow and control stay unseen.
+				focusPath: focus?.arm.arm === "on" && focus.path ? resolve(focus.path) : undefined,
+				reason,
+				last: { model: worked.ref ?? worked.model, thinking: worked.thinking, turns: shift.turns, wallMin: shift.wallMin, error: shift.error },
+				failing,
+				diff,
+				tools: shift.tools,
+				earlier,
+				target,
+			},
+		);
+		const publish = await publishShift(runState ?? noRunState(), { ticket, attempt: "advice", shift: "advice", route: callRoute });
+		started = true;
+		call = await runShift(
+			backend,
+			{
+				root,
+				cwd,
+				route: callRoute,
+				prompt,
+				systemPrompt: config.advisorInstructions ? `${ADVISOR_PROMPT}\n${config.advisorInstructions}` : ADVISOR_PROMPT,
+				softLimitPct: config.softLimitPct ?? 80,
+				// The wrap-up, never the worker's handoff request: at the soft limit and on a STOP file.
+				softLimitSteer: ADVISOR_WRAP_UP_PROMPT,
+				stopSteer: ADVISOR_WRAP_UP_PROMPT,
+				// A reply already on its way when the runner aborts the call is kept (design §4.6).
+				drainOnAbort: true,
+				// One call: no handoffs, no in-place swaps; no ticket path, no diff stat.
+				maxHandoffs: 0,
+			},
+			(event) => {
+				log({ ticket, attempt: "advice", dual: "advice", event });
+				publish(event);
+			},
+		);
+	} catch (error) {
+		thrown = error;
+		// A step before the call threw (reading the facts): the call never reached `startShift`.
+		if (!started) giveBack();
+	} finally {
+		releaseSlot?.();
+		await runState?.removeWorker({ ...ticket, dual: "advice" });
+	}
+
+	// The undo, in this order, each step once more after a throw: the ticket's files written back
+	// (an edit drops the notes), the branch rewound to the pin, the worktree's changes discarded.
+	// `retried` keeps each step whose first run threw, with that error: the first run may have done
+	// part of its work (a restore that wrote the file back, then failed to resync the spec table),
+	// so what the second run returns no longer says whether the advisor changed anything.
+	const failures = [];
+	const retried = new Map();
+	const twice = async (step, run) => {
+		try {
+			return await run();
+		} catch (first) {
+			retried.set(step, first);
+			try {
+				return await run();
+			} catch (error) {
+				failures.push({ step, error });
+				return undefined;
+			}
+		}
+	};
+	const restored = await twice("restoreTicket", () => tracker.restoreTicket(ticket, snapshot));
+	const moved = await twice("rewind", () => workspace.rewind(ticket, pin));
+	const discarded = (await twice("discardAfterReview", () => workspace.discardAfterReview(ticket))) ?? [];
+	const failed = new Set(failures.map((f) => f.step));
+	/** A step whose second run did what its first could not: its first error, as a warning. */
+	const failedOnce = (step, more = "") => (retried.has(step) && !failed.has(step) ? [`${step} failed once (${oneLineError(retried.get(step))})${more}`] : []);
+	// A ticket the advisor edited, one that could not be written back, or one whose restore needed a
+	// second run (the first may have written an edited file back) drops the notes.
+	const edited = restored === true || retried.has("restoreTicket");
+	// A rewind that needed a second run may have moved the branch in its first: said as moved.
+	const rewound = moved === true || failedOnce("rewind").length > 0;
+	const warnings = [
+		...(restored === true ? ["the advisor edited the ticket; reverted"] : []),
+		...failedOnce("restoreTicket", "; notes dropped"),
+		...(rewound ? [`the advisor moved the branch; reset to ${String(pin).slice(0, 7)}`] : []),
+		...failedOnce("rewind"),
+		...failedOnce("discardAfterReview"),
+		...failures.map((f) => `${f.step} failed twice: ${oneLineError(f.error)}`),
+	];
+	const undoLines = [...warnings.map((w) => `- Warning: ${w}`), ...(Array.isArray(discarded) && discarded.length ? [`- Discarded: ${discarded.join(", ")}`] : [])];
+
+	let text;
+	let pending;
+	if (thrown || (call.error && !reviewStopped(call))) {
+		// An error thrown by the call, or one it ended with: not run. A provider limit or a rejected
+		// key is handled as after any other model call the runner makes.
+		const down = call ? await providerFailure({ shift: call, route: callRoute, ticket, config, classify, clock, cooldowns, authBlocked }).catch(() => null) : null;
+		if (call) accumulateUsage(ticketUsage, call);
+		text = [block({ notRun: down ?? oneLineError(thrown ?? call.error) }), ...undoLines].join("\n");
+	} else {
+		accumulateUsage(ticketUsage, call);
+		const markers = parseAdvice(call.text);
+		const filtered = filterAdvice(markers, earlier);
+		const notes = edited ? [] : filtered.notes;
+		const dropped = edited && filtered.notes.length ? { ...filtered.dropped, edited: filtered.notes.length } : filtered.dropped;
+		const ended = reviewStopped(call) ? "stopped" : call.handoff ? "budget" : undefined;
+		text = formatAdviceBlock({
+			shift: afterShift,
+			trigger,
+			arm,
+			route: callRoute,
+			notes,
+			dropped,
+			ended,
+			found: markers.length,
+			warnings: [...(call.warnings ?? []), ...warnings],
+			discarded: Array.isArray(discarded) ? discarded : [],
+			call,
+		});
+		pending = arm.arm === "on" && notes.length ? { shift: afterShift, notes: notes.length, critical: notes.filter((n) => n.severity === "critical").length, target } : null;
+	}
+
+	if (failures.length) {
+		// The next shift and its gate must not run on files the advisor wrote (design §4.11): the
+		// claim ends like a plan stop, the branch kept for a human. The reconcile step posts the
+		// `- Stopped:` reason to the issue (§3.11): a path in the error is made repo-relative, or `~`,
+		// before the line is cut. The `- Warning:` line above keeps the raw error for this machine.
+		const raw = failures[0].error;
+		const why = `advisor changes could not be undone: ${failureReason(raw, root)}`;
+		const branch = (await workspace.keep(ticket)).branch;
+		await tracker.appendComment(ticket, [text, `- Branch kept: ${branch}`, `- Stopped: ${why}`].join("\n"));
+		return { stop: why };
+	}
+	await tracker.appendComment(ticket, text);
+	return pending === undefined ? {} : { pending };
+}
+
+/**
+ * The advisor's route (design §4.3): planned on `tier` as if the ticket were untyped and unrouted,
+ * like the review's. The last worker model is blocked first, so the advice is a second opinion; when
+ * that leaves no model, it is planned again without that block.
+ */
+async function planAdvisor({ ticket, config, tier, authBlocked, lastModel, cooldowns, clock, slots }) {
+	const now = clock.now();
+	const active = await cooldowns.active(now);
+	const plan = (blocked) =>
+		planTicketShift({
+			ticket: { ...ticket, type: undefined, model: undefined, skills: [], budget: undefined },
+			config: { ...config, routing: {}, defaultTier: tier },
+			history: blocked.length ? { blockedModels: blocked } : {},
+			cooldowns: active,
+			now,
+			fullProviders: slots ? slots.fullProviders() : [],
+		});
+	let planned = plan(lastModel ? [...authBlocked, lastModel] : [...authBlocked]);
+	if (!planned.model && lastModel) planned = plan([...authBlocked]);
+	// Every model cooling, full, skipped for its key, or none at all: no advisor for this advice point.
+	return planned.model ? { route: planned } : { why: `no free model on ${tier ?? "the default tier"}` };
+}
+
+/** Whether the advisor's changes can be undone here: the workspace's commit, pin, rewind and
+ * discard, and the tracker's snapshot and restore (design §4.1 step 4). */
+function canUndoAdvice(workspace, tracker) {
+	return ["commit", "head", "rewind", "discardAfterReview"].every((m) => typeof workspace?.[m] === "function") && ["snapshotTicket", "restoreTicket"].every((m) => typeof tracker?.[m] === "function");
+}
+
+/** What `run` gives, or undefined when it throws: a fact an advisor prompt can do without. */
+async function optional(run) {
+	try {
+		return await run();
+	} catch {
+		return undefined;
+	}
+}
+
+/** `1 advisor call`, `2 advisor calls`. */
+function plural(n, noun) {
+	return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/** One line: every stretch of whitespace, line breaks included, is one space. */
+function oneLine(text) {
+	return String(text ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/** An error's first line, at most 200 characters. */
+function oneLineError(error) {
+	const first = String(error?.message ?? error ?? "")
+		.split("\n")
+		.find((line) => line.trim());
+	return truncate(first ?? "unknown error", 200) || "unknown error";
+}
+
+/** The `- Advice: shown · …` report line of a worker shift whose prompt carried the advice line (design §4.4). */
+function adviceReportLines(shown) {
+	if (!shown) return [];
+	const critical = shown.critical ? ` (${shown.critical} critical)` : "";
+	return [`- Advice: shown · ${plural(shown.notes, "note")}${critical} from shift ${shown.shift}`];
 }
 
 /** A shift ended by the runner stopping (a STOP file, or a signal that wrote one): `stop` is its handoff kind. */
@@ -1919,10 +2564,23 @@ function markerProse(lastText) {
 }
 
 const WALL_TICK = Symbol("wall-clock tick");
+const DRAIN_DONE = Symbol("drain time up");
+/** How long `drainOnAbort` reads on after the runner aborts a shift. */
+const DRAIN_MS = 2000;
+/** How many of a shift's last tool events its result keeps (`result.tools`). */
+const TOOLS_KEPT = 20;
+
+/** How many handoff notes (`### Handoff…` headings) a ticket's text holds. */
+function handoffNotes(text) {
+	return text.match(/^### Handoff/gm)?.length ?? 0;
+}
 
 /** Consume one shift's events into a result. `sectionOf` scopes the ticket file to this
- * ticket's own section (a shared OpenSpec .shiftwork.md) when looking for its handoff note. */
-async function runShift(backend, request, log, { sectionOf = (text) => text } = {}) {
+ * ticket's own section (a shared OpenSpec .shiftwork.md) when looking for its handoff note.
+ * `request.stopSteer` replaces `STOP_STEER` when a STOP file appears; with `request.drainOnAbort`,
+ * a shift the runner aborts is read on for up to 2 s, so a reply already on its way is kept.
+ * `result.tools` holds the shift's last 20 tool events. Exported for tests. */
+export async function runShift(backend, request, log, { sectionOf = (text) => text } = {}) {
 	const result = {
 		usage: { input: 0, output: 0, totalTokens: 0 },
 		costUsd: 0,
@@ -1936,6 +2594,7 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 		warnings: [],
 		handoff: null,
 		handoffs: [],
+		tools: [],
 	};
 	let shift;
 	try {
@@ -1958,33 +2617,50 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 	let exceededKind = null;
 	let ticketSnapshot = null;
 	let contextTokens = 0;
+	// Set when the runner itself aborts the shift (a hard limit, the grace turns ending, STOP, an
+	// agent's handoff note): only then does `drainOnAbort` read on after the loop.
+	let abortedByRunner = false;
+
+	async function abortShift() {
+		abortedByRunner = true;
+		await shift.abort().catch(() => {});
+	}
+
+	/** A text or error event's output, into the result. */
+	function takeOutput(event) {
+		if (event.type === "text") {
+			result.text += `${event.text}\n`;
+			if (String(event.text ?? "").trim()) result.lastText = event.text;
+		} else if (event.type === "error") {
+			result.error = event.message;
+			result.errorHeaders = event.headers;
+			result.errorKind = event.kind;
+		}
+	}
 
 	async function hasAgentHandoff() {
 		if (!request.ticketPath) return false;
 		try {
 			const text = sectionOf(await readFile(request.ticketPath, "utf8"));
-			if (!text.includes("### Handoff")) return false;
-			if (ticketSnapshot === null) return true;
-			const lastOld = ticketSnapshot.lastIndexOf("### Handoff");
-			const lastNew = text.lastIndexOf("### Handoff");
-			return lastNew > lastOld;
+			// A new note is one more heading than at the soft limit. Where the last one sits says
+			// nothing: an agent that ticks a checkbox or writes above an older note moves it down.
+			return handoffNotes(text) > handoffNotes(ticketSnapshot ?? "");
 		} catch {
 			return false;
 		}
 	}
 
 	async function freshHandoff(reason, kind) {
-		await shift.abort().catch(() => {});
+		await abortShift();
 		result.stopReason = result.stopReason ?? "budget";
 		result.handoff = { reason, kind };
 	}
 
 	async function tryInPlace(reason, kind) {
 		const maxHandoffs = request.maxHandoffs ?? Infinity;
-		const next =
-			request.planHandoff && kind
-				? { ...request.planHandoff(kind, currentRoute), backend: currentRoute.backend }
-				: undefined;
+		const planned = request.planHandoff && kind ? request.planHandoff(kind, currentRoute) : undefined;
+		// A plan that is a wait or a stop names no model: there is nothing to swap to in place.
+		const next = planned?.model ? { ...planned, backend: currentRoute.backend } : undefined;
 		const canSwap =
 			next &&
 			next.model !== currentRoute.model &&
@@ -2034,7 +2710,7 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 	}
 
 	async function finishStop(agentNote) {
-		await shift.abort().catch(() => {});
+		await abortShift();
 		result.stopReason = "STOP file";
 		result.handoff = { reason: "STOP file", kind: "stop", agentNote };
 	}
@@ -2074,12 +2750,60 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 	}
 	const iterator = shift.events[Symbol.asyncIterator]();
 	let pendingNext = null;
+	// The event the loop is handling; null while it handles a wall-clock tick.
+	let current = null;
+
+	/** After the runner aborted the shift, read on (`drainOnAbort`): the output of the event the loop
+	 * broke on, then the same iterator's events until `end`, for at most DRAIN_MS. Text, errors,
+	 * usage and cost reach the result; the meter, STOP and the limits are no longer checked. */
+	async function drainAfterAbort(cut) {
+		if (cut) takeOutput(cut);
+		if (cut?.type === "end") return;
+		resetWallTimer();
+		let timer;
+		const timeUp = new Promise((resolve) => {
+			timer = setTimeout(() => resolve(DRAIN_DONE), DRAIN_MS);
+		});
+		try {
+			for (;;) {
+				// A `next()` still pending from a wall-clock break holds the next event: reuse it.
+				pendingNext ??= iterator.next();
+				const next = await Promise.race([pendingNext, timeUp]);
+				if (next === DRAIN_DONE) break;
+				pendingNext = null;
+				if (next.done) break;
+				const observed = applyProfileContext(next.value, currentRoute.contextWindow);
+				log(observed);
+				if (observed.type === "turn") {
+					result.usage.input += observed.usage?.input ?? 0;
+					result.usage.output += observed.usage?.output ?? 0;
+					result.usage.totalTokens += observed.usage?.totalTokens ?? 0;
+					result.costUsd += observed.costUsd ?? 0;
+				} else if (observed.type === "cost") {
+					result.costUsd += observed.costUsd ?? 0;
+				} else if (observed.type === "end") {
+					break;
+				} else {
+					takeOutput(observed);
+				}
+			}
+		} catch {
+			// The aborted stream failed: what it gave before that is kept.
+			pendingNext = null;
+		} finally {
+			clearTimeout(timer);
+			// A `next()` left pending at the time limit may still reject when the shift closes.
+			pendingNext?.catch(() => {});
+		}
+	}
+
 	try {
 		for (;;) {
 			pendingNext ??= iterator.next();
 			if (pendingTick === null) pendingTick = nextWallTick() ?? new Promise(() => {});
 			const next = await Promise.race([pendingNext, pendingTick]);
 			if (next === WALL_TICK) {
+				current = null;
 				resetWallTimer();
 				if (await checkLimit(meter.observe({ type: "tick" }))) break;
 				continue;
@@ -2087,6 +2811,7 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 			pendingNext = null;
 			if (next.done) break;
 			const event = next.value;
+			current = event;
 			const observed = applyProfileContext(event, currentRoute.contextWindow);
 			log(observed);
 			let limit = null;
@@ -2108,11 +2833,15 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 				result.costUsd += observed.costUsd ?? 0;
 			} else if (observed.type === "context") {
 				contextTokens = observed.tokens ?? contextTokens;
+			} else if (observed.type === "tool") {
+				// Kept before any limit check, so the call that trips a limit is among them.
+				result.tools.push({ type: "tool", name: observed.name, input: observed.input });
+				if (result.tools.length > TOOLS_KEPT) result.tools.shift();
 			}
 
 			limit = meter.observe(observed) ?? limit;
 			if (exceededKind !== "stop" && request.root && checkStop(request.root)) {
-				await beginGrace(STOP_STEER, "stop");
+				await beginGrace(request.stopSteer ?? STOP_STEER, "stop");
 			}
 			if (await checkLimit(limit)) break;
 
@@ -2127,7 +2856,7 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 					if (exceededKind === "stop") {
 						await finishStop(true);
 					} else {
-						await shift.abort().catch(() => {});
+						await abortShift();
 						result.stopReason = result.stopReason ?? "agent-handoff";
 						result.handoff = { reason: "agent handoff", kind: exceededKind, agentNote: true };
 					}
@@ -2143,18 +2872,14 @@ async function runShift(backend, request, log, { sectionOf = (text) => text } = 
 				}
 			}
 
-			if (event.type === "text") {
-				result.text += `${event.text}\n`;
-				if (String(event.text ?? "").trim()) result.lastText = event.text;
-			} else if (event.type === "error") {
-				result.error = event.message;
-				result.errorHeaders = event.headers;
-				result.errorKind = event.kind;
-			} else if (event.type === "end") {
+			if (event.type === "end") {
 				result.stopReason = event.stopReason;
 				break;
 			}
+			takeOutput(event);
 		}
+		// Every break above that follows a runner abort comes before `takeOutput`: the drain takes that event's output too.
+		if (request.drainOnAbort && abortedByRunner) await drainAfterAbort(current);
 	} finally {
 		resetWallTimer();
 		await shift.close?.().catch(() => {});
@@ -2226,23 +2951,580 @@ function isBackendUnavailable(message, route) {
 	return LOCAL_PROVIDERS.has(route?.provider) && CONNECTION_ERROR.test(message.trim());
 }
 
-/** A wall-clock duration in minutes as "45s", "12m 34s" or "2h 5m". */
-export function formatDuration(minutes) {
-	const seconds = Math.max(0, Math.round((minutes ?? 0) * 60));
-	const h = Math.floor(seconds / 3600);
-	const m = Math.floor((seconds % 3600) / 60);
-	const s = seconds % 60;
-	if (h) return `${h}h ${m}m`;
-	return m ? `${m}m ${s}s` : `${s}s`;
+// `formatDuration` lives in prompt.js, where the advice block (advice.js) shares it; still exported here.
+export { formatDuration };
+
+/**
+ * The `- Skills:` report line of a restricted route: its granted groups, the tier's preloads
+ * marked `(preloaded)`. None on an unrestricted route, whose backend keeps its own discovery.
+ */
+function skillsLines(route) {
+	const skills = route?.skills;
+	if (!skills?.restricted) return [];
+	const preloaded = new Set(skills.preloadGroups ?? []);
+	const groups = (skills.groups ?? []).map((group) => (preloaded.has(group) ? `${group} (preloaded)` : group));
+	return [`- Skills: ${groups.length ? groups.join(", ") : "none"}`];
 }
 
-function shiftReport({ number, route, shift, verifyResult, decision, classificationNote, ticketUsage }) {
+/**
+ * A claim's focus (design §3.1-3.5, §3.10-3.12), built once per `workTicket` call by code, before
+ * the dual round and before `workspace.prepare`, from the root checkout. Nothing is written here:
+ * {@link storeFocus} writes the focus file once the focus call (§3.14) has run or been skipped.
+ *
+ * - Null when the focus arm is `off` (no block, `enabled: false` or `--no-focus`, the ticket's
+ *   `**Focus:** off`, or a filter): nothing is read or written and no report line is written.
+ * - Otherwise the focus from the ticket's head (`tracker.ticketHead`, else the file's head), the
+ *   skill catalog, the ADRs, the ticket's resolved blockers and the files that define or use the
+ *   identifiers its head names (`workspace.grepFiles`, when the workspace has it), with what it
+ *   was built from (`head`, `catalog`, `adrs`) and, for a tracker that can store it, the focus
+ *   file's path (`stored`) and its text on disk now (`onDisk`), where a focus call's record is.
+ * - Fails open: any error gives `line: failed (<reason>)` and no focus, and the claim goes on.
+ *
+ * @returns {Promise<null | { arm: { arm: string, label: string, ignored?: string }, ignored: string, focus: object | null, head?: string, catalog?: object, adrs?: object[], stored?: string | null, onDisk?: string | null, line?: string }>}
+ */
+async function claimFocus({ root, ticket, tracker, config, classification, catalog, workspace }) {
+	const arm = focusArm(config, ticket, ticket.type ?? classification?.type ?? config.defaultType);
+	if (arm.arm === "off") return null;
+	const ignored = arm.ignored !== undefined ? ` · ticket value "${arm.ignored}" ignored` : "";
+	try {
+		const head = typeof tracker.ticketHead === "function" ? await tracker.ticketHead(ticket) : splitComments(await readFile(ticket.path, "utf8")).head;
+		// Blockers in the same feature; `buildFocus` points only at resolved ones.
+		const blockers = ticket.blockedBy?.length ? (await tracker.list()).filter((t) => t.feature === ticket.feature && ticket.blockedBy.includes(t.number)) : [];
+		const symbolFiles = await grepSymbolFiles(workspace, head);
+		const skills = catalog ?? (await skillCatalog(config, root));
+		const adrs = await readAdrs(root);
+		const focus = buildFocus({ head, root, catalog: skills, adrs, blockers, symbolFiles, config, ticket });
+		const stored = typeof tracker.writeFocus === "function" && typeof tracker.focusPath === "function" ? tracker.focusPath(ticket) : null;
+		const onDisk = stored ? await readFile(stored, "utf8").catch(() => null) : null;
+		return { arm, ignored, focus, head, catalog: skills, adrs, stored, onDisk };
+	} catch (error) {
+		// The report reaches GitHub (§3.11): an fs error's absolute path is made repo-relative, or `~`.
+		const reason = failureReason(error, root);
+		return { arm, ignored, focus: null, path: null, line: `failed (${reason})${ignored}` };
+	}
+}
+
+/**
+ * Write a claim's focus (design §3.5, §3.14 step 5): the code focus, with the focus call's record
+ * merged in when there is one (`call`, by `mergeFocus`), written through `tracker.writeFocus` when
+ * its bytes differ from the file on disk, read again now: whatever a focus call wrote into the file
+ * does not survive. A tracker without `writeFocus` keeps the focus in the prompt only (`not stored`).
+ *
+ * `line` is the `- Focus:` report line's value: `<arm> · <n> pointers · skills <groups|none> ·
+ * <path>`, or `<arm> · nothing found · <path>`; an ignored ticket value adds `· ticket value "<v>"
+ * ignored`, and the focus call's `token` ends it as `· approach <token>`. Fails open, as
+ * {@link claimFocus} does.
+ *
+ * @returns {Promise<null | { arm: object, focus: object | null, path: string | null, line: string }>}
+ */
+async function storeFocus({ root, ticket, tracker, config, claimed, call, token }) {
+	if (!claimed) return null;
+	if (!claimed.focus) return { arm: claimed.arm, focus: null, path: null, line: claimed.line };
+	const { arm, ignored } = claimed;
+	const approach = token ? ` · approach ${token}` : "";
+	try {
+		const focus = call ? mergeFocus(claimed.focus, call, { config, catalog: claimed.catalog, head: claimed.head, root, ticket }) : claimed.focus;
+		let path = null;
+		if (typeof tracker.writeFocus === "function") {
+			const text = formatFocusFile(focus, { ticket, arm: arm.label });
+			// Compared with the file on disk, never with an earlier write of this runner's.
+			const onDisk = claimed.stored ? await readFile(claimed.stored, "utf8").catch(() => null) : null;
+			path = onDisk === text ? claimed.stored : await tracker.writeFocus(ticket, text);
+		}
+		const where = path ? relative(root, path).split(sep).join("/") : "not stored";
+		return { arm, focus, path, line: `${focusSummary(focus, arm.label)} · ${where}${ignored}${approach}` };
+	} catch (error) {
+		const reason = failureReason(error, root);
+		return { arm, focus: null, path: null, line: `failed (${reason})${ignored}` };
+	}
+}
+
+/**
+ * The focus file put back to the bytes it held when the claim read it (`claimed.onDisk`), on a claim
+ * that ends right after its focus call (a STOP, an undo that failed twice), where {@link storeFocus}
+ * never runs: nothing a call wrote into the file survives (design §3.14). A file the call made where
+ * there was none is removed. Only when the file on disk now differs; at best effort, since the claim
+ * is ending anyway and the next claim's `storeFocus` compares with the file on disk again.
+ */
+async function putBackFocusFile({ ticket, tracker, claimed }) {
+	if (!claimed?.stored) return;
+	try {
+		const now = await readFile(claimed.stored, "utf8").catch(() => null);
+		if (now === claimed.onDisk) return;
+		if (claimed.onDisk === null) await rm(claimed.stored, { force: true });
+		else await tracker.writeFocus(ticket, claimed.onDisk);
+	} catch {
+		// Left as the call left it: the next claim validates the file again, and reuses a record only
+		// with that claim's own `approach-inputs`.
+	}
+}
+
+/** The workspace methods the focus call's guard needs beside `throwawayTree` (design §3.14). */
+const FOCUS_UNDO_METHODS = ["branchState", "resetBranch", "redo", "commit", "head", "rewind", "discardAfterReview"];
+/** The most paths a `- Warning:` about the main checkout names. */
+const ROOT_PATHS_NAMED = 5;
+
+/**
+ * The focus call's cache key (design §3.14): the first 8 hex characters of the sha1 of the focus
+ * `inputs` and `config.focusInstructions`.
+ */
+function approachInputs(inputs, instructions) {
+	return createHash("sha1")
+		.update(JSON.stringify([inputs, typeof instructions === "string" ? instructions : ""]))
+		.digest("hex")
+		.slice(0, 8);
+}
+
+/**
+ * The focus call of a claim (design §3.14): before the claim's first shift, one short model call
+ * that reads the ticket and the code in a throwaway worktree and writes the ticket's approach, up
+ * to six reads and up to two skill groups, as markers.
+ *
+ * Null, with no report token, unless the focus arm is `on` or `shadow`, `focus.call` is true and
+ * the ticket is not plan or research. Then, without a call: `cached` when the focus file holds a
+ * record with this claim's `approach-inputs` (validated again, `record`), even with a STOP file
+ * there; else null when a STOP file exists; `skipped (not stored)` for a tracker without
+ * `writeFocus`; `skipped (needs worktrees)` for a workspace without `throwawayTree`; `skipped
+ * (cannot undo)` without any other method the guard needs (the workspace's `FOCUS_UNDO_METHODS`,
+ * the tracker's `snapshotTicket` and `restoreTicket`). Otherwise {@link runFocusCall}.
+ *
+ * @returns {Promise<null | { token?: string, record?: object | null, stop?: boolean, needsInfo?: string }>}
+ */
+async function focusCall(ctx) {
+	const { root, ticket, tracker, config, workspace, claimed, classification } = ctx;
+	if (!claimed?.focus || (claimed.arm.arm !== "on" && claimed.arm.arm !== "shadow")) return null;
+	if (config.focus?.call !== true) return null;
+	const type = ticket.type ?? classification?.type ?? config.defaultType;
+	if (trackerOnly(ticket) || type === "plan" || type === "research") return null;
+	const inputs = approachInputs(claimed.focus.inputs, config.focusInstructions);
+	// A reopen, a needs-info answer or a STOP return with unchanged inputs reuses the stored record
+	// (`onDisk` is read only for a tracker with `writeFocus`).
+	const cached = claimed.onDisk ? readFocusCache(claimed.onDisk, { root, catalog: claimed.catalog }) : null;
+	if (cached?.inputs === inputs) return { token: "cached", record: cached };
+	// Only after the cache: a STOP written since the claim (`shiftwork stop` in a parallel run) must
+	// not let `storeFocus` rewrite the file from code focus alone, which would erase the record.
+	if (checkStop(root)) return null;
+	if (typeof tracker.writeFocus !== "function") return { token: "skipped (not stored)" };
+	if (typeof workspace?.throwawayTree !== "function") return { token: "skipped (needs worktrees)" };
+	if (!FOCUS_UNDO_METHODS.every((m) => typeof workspace[m] === "function") || !["snapshotTicket", "restoreTicket"].every((m) => typeof tracker[m] === "function")) {
+		return { token: "skipped (cannot undo)" };
+	}
+	return runFocusCall({ ...ctx, inputs });
+}
+
+/**
+ * The focus call itself (design §3.14 "How it is made"), modelled on the advisor call:
+ *
+ * 1. The probe (`ctx.probe`), then the active cooldowns; then, with nothing awaited between them,
+ *    the route (`planFocusCall`, on `focus.tier`), the budget (`sideCallBudget` over the ticket
+ *    budget) and the provider slot. A skip there writes `### Focus — before shift N` with
+ *    `- Approach: not written (<why>)`, holds nothing and stores nothing.
+ * 2. Its own run-state entry (`focus`), then the guard: the ticket's files kept
+ *    (`snapshotTicket`); the ticket's worktree committed and its HEAD pinned when it exists, else
+ *    its branch's sha when only the branch exists (`branchState`), else, on a first claim, what
+ *    exists of it and of a fresh dual ticket's candidates; the root checkout's status
+ *    (`rootStatus`, when the workspace has it, `.scratch/` in it only in a run of one worker).
+ *    Then the throwaway tree, and `runShift` there with `FOCUS_CALL_PROMPT` (plus
+ *    `config.focusInstructions`), the wrap-up at the soft limit and on a STOP file, a reply on its
+ *    way kept after an abort, no handoffs.
+ * 3. In `finally`: the tree removed (a throw is only a warning), then the slot released and the
+ *    run-state entry removed.
+ * 4. The undo, each step once more after a throw: the ticket's files written back; the worktree
+ *    rewound to the pin and its changes discarded, or the bare branch reset to its sha, or, on a
+ *    first claim, whatever the call made of the ticket's branch or worktree (or a candidate's)
+ *    removed with `redo`; then the root checkout compared. An edited ticket, or a branch or
+ *    worktree that changed, drops the call's output (stored as `approach: none (dropped: …)`); a
+ *    changed main checkout is only a warning. An undo that failed twice ends the claim at
+ *    needs-info (`needsInfo`), the branch kept only when it exists.
+ * 5. `providerFailure` on an error, and the call's usage in `ticketUsage`.
+ * 6. A STOP file: the block says `- Approach: not written (stopped)`, nothing is stored, and the
+ *    claim stops (`stop`).
+ *
+ * A call that ran to its end gives `record`, stored even when it wrote nothing usable (`approach:
+ * none (<why>)`), and its token: `new`, `none`, `quarantined` or `dropped`. A call that ended with
+ * an error stores nothing: `skipped (error: <first line>)`.
+ */
+async function runFocusCall(ctx) {
+	const { root, ticket, tracker, backend, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, ticketUsage, claimed, shiftNumber, dualFresh, parallel, probe, inputs } = ctx;
+	const settings = config.focus;
+	const heading = (route) => `### Focus — ${route ? `${route.backend} ${route.model} (${route.thinking ?? "default"}) ` : ""}before shift ${shiftNumber}`;
+	const skip = async (why, token = why) => {
+		await tracker.appendComment(ticket, [heading(), `- Approach: not written (${oneLine(why)})`].join("\n"));
+		return { token: `skipped (${token})` };
+	};
+
+	await probe();
+	const now = clock.now();
+	const active = await cooldowns.active(now);
+	// Plan, budget and slot are one synchronous block, as in the shift cycle: a skip holds nothing,
+	// and two workers can never take the last slot together.
+	const planned = planFocusCall({ ticket, config, tier: settings.tier, authBlocked, cooldowns: active, now, slots });
+	if (!planned.route) return skip(planned.why);
+	// No worker route is planned yet: only the top-level `unlimited` lifts the ticket budget here.
+	const fit = sideCallBudget(settings.budget ?? DEFAULT_FOCUS_BUDGET, resolveTicketBudget(ticket, config), ticketUsage, liftedFor(undefined, config));
+	if (!fit.ok) return skip(fit.reason, "ticket budget too low");
+	const route = { ...planned.route, budget: fit.budget };
+	const releaseSlot = slots ? slots.acquire(route.provider) : undefined;
+	// A guard: with nothing awaited since the plan, which skipped full providers, the slot is free.
+	if (slots && !releaseSlot) return skip(`${route.provider} at its concurrency limit`);
+
+	const by = `${route.backend} ${route.model} (${route.thinking ?? "default"})`;
+	const scratch = parallel <= 1;
+	const candidates = dualFresh ? DUAL_LABELS.map((label) => ({ ...ticket, suffix: label.toLowerCase() })) : [];
+	let call = null;
+	let thrown = null;
+	let started = false;
+	let tree = null;
+	let removeError = null;
+	let snapshot;
+	let before;
+	let pin;
+	let rootBefore = null;
+	// On a first claim: the ticket, and the candidates of a fresh dual ticket, that had neither a
+	// worktree nor a branch before the call. What the call makes of them is removed after it.
+	const fresh = [];
+	try {
+		const publish = await publishShift(runState ?? noRunState(), { ticket, attempt: "focus", shift: "focus", route });
+		snapshot = await tracker.snapshotTicket(ticket);
+		before = await workspace.branchState(ticket);
+		if (before?.worktree) {
+			await workspace.commit(ticket);
+			pin = await workspace.head(ticket);
+		} else if (!before?.sha) {
+			fresh.push(ticket);
+			for (const candidate of candidates) {
+				const state = await workspace.branchState(candidate);
+				if (!state?.worktree && !state?.sha) fresh.push(candidate);
+			}
+		}
+		if (typeof workspace.rootStatus === "function") rootBefore = await workspace.rootStatus({ scratch });
+		// Made only now: a skip above never pays for a checkout.
+		tree = await workspace.throwawayTree(ticket);
+		// Absolute paths: `root` may be relative to the process, and the call runs in the throwaway tree.
+		const prompt = buildFocusCallPrompt(
+			{ ...ticket, path: resolve(ticket.path), ...(ticket.specPath ? { specPath: resolve(ticket.specPath) } : {}) },
+			{
+				root: resolve(root),
+				head: claimed.head,
+				verify: ticket.verify,
+				pointers: claimed.focus.pointers,
+				catalog: claimed.catalog,
+				adrs: claimed.adrs,
+				context: existsSync(join(root, "CONTEXT.md")) ? resolve(root, "CONTEXT.md") : undefined,
+			},
+		);
+		started = true;
+		call = await runShift(
+			backend,
+			{
+				root,
+				cwd: tree.cwd,
+				route,
+				prompt,
+				systemPrompt: config.focusInstructions ? `${FOCUS_CALL_PROMPT}\n${config.focusInstructions}` : FOCUS_CALL_PROMPT,
+				softLimitPct: config.softLimitPct ?? 80,
+				// The wrap-up, never the worker's handoff request: at the soft limit and on a STOP file.
+				softLimitSteer: FOCUS_WRAP_UP_PROMPT,
+				stopSteer: FOCUS_WRAP_UP_PROMPT,
+				// A reply already on its way when the runner aborts the call is kept.
+				drainOnAbort: true,
+				// One call: no handoffs, no in-place swaps; no ticket path, no diff stat.
+				maxHandoffs: 0,
+			},
+			(event) => {
+				log({ ticket, attempt: "focus", dual: "focus", event });
+				publish(event);
+			},
+		);
+	} catch (error) {
+		thrown = error;
+	} finally {
+		// The tree goes first; one that stays is cleared by the next focus call or the landing.
+		if (tree) {
+			try {
+				await tree.remove();
+			} catch (error) {
+				removeError = error;
+			}
+		}
+		releaseSlot?.();
+		await runState?.removeWorker({ ...ticket, dual: "focus" });
+	}
+	const removeWarning = removeError ? [`- Warning: the throwaway tree was not removed: ${oneLineError(removeError)}`] : [];
+	if (!started) {
+		// A step before the call threw: the model never ran, so there is nothing to undo. The token
+		// ends every `### Shift` report's `- Focus:` line, which reaches GitHub (§3.11): an error's
+		// absolute path (a worktree under the home directory) is made repo-relative, or `~`.
+		const why = `error: ${failureReason(thrown, root)}`;
+		await tracker.appendComment(ticket, [heading(), `- Approach: not written (${why})`, ...removeWarning].join("\n"));
+		return { token: `skipped (${why})` };
+	}
+
+	// The undo, each step once more after a throw (as the advisor call's): `retried` keeps each step
+	// whose first run threw, since that run may have done part of its work.
+	const failures = [];
+	const retried = new Map();
+	const twice = async (step, run) => {
+		try {
+			return await run();
+		} catch (first) {
+			retried.set(step, first);
+			try {
+				return await run();
+			} catch (error) {
+				failures.push({ step, error });
+				return undefined;
+			}
+		}
+	};
+	const restored = await twice("restoreTicket", () => tracker.restoreTicket(ticket, snapshot));
+	let changed = false;
+	let discarded = [];
+	if (before?.worktree) {
+		const moved = await twice("rewind", () => workspace.rewind(ticket, pin));
+		const left = await twice("discardAfterReview", () => workspace.discardAfterReview(ticket));
+		discarded = Array.isArray(left) ? left : [];
+		// A step that needed a second run may have done its work in the first (a discard whose
+		// `git checkout -- .` ran and whose `git clean` threw): its second run says nothing changed.
+		changed = moved === true || retried.has("rewind") || retried.has("discardAfterReview") || discarded.length > 0;
+	} else if (before?.sha) {
+		const reset = await twice("resetBranch", () => workspace.resetBranch(ticket, before.sha));
+		changed = reset === true || retried.has("resetBranch");
+	} else {
+		for (const t of fresh) {
+			const after = await twice("branchState", () => workspace.branchState(t));
+			if (!after?.worktree && !after?.sha) continue;
+			// `prepare` must never adopt what the call made.
+			await twice("redo", () => workspace.redo(t));
+			changed = true;
+		}
+	}
+	const rootChanged = rootBefore ? await rootDifference({ root, ticket, claimed, parallel, before: rootBefore, read: () => workspace.rootStatus({ scratch }) }) : [];
+
+	const failed = new Set(failures.map((f) => f.step));
+	const edited = restored === true || retried.has("restoreTicket");
+	const named = rootChanged.slice(0, ROOT_PATHS_NAMED).join(", ") + (rootChanged.length > ROOT_PATHS_NAMED ? ` and ${rootChanged.length - ROOT_PATHS_NAMED} more` : "");
+	const warnings = [
+		...(restored === true ? ["the focus call edited the ticket; reverted"] : []),
+		...(changed ? ["the focus call changed the ticket's branch or worktree; reset"] : []),
+		...(rootChanged.length ? [`the focus call changed ${named} in the main checkout; not restored`] : []),
+		...[...retried].filter(([step]) => !failed.has(step)).map(([step, error]) => `${step} failed once (${oneLineError(error)})${step === "restoreTicket" ? "; output dropped" : ""}`),
+		...failures.map((f) => `${f.step} failed twice: ${oneLineError(f.error)}`),
+		...(call?.warnings ?? []),
+	];
+	const block = (approach, pointers) =>
+		[
+			heading(route),
+			`- Approach: ${approach}`,
+			...(pointers === undefined ? [] : [`- Pointers: ${pointers} from the call`]),
+			...(call ? [`- Usage: ${call.usage?.input ?? 0} in / ${call.usage?.output ?? 0} out tokens, $${(call.costUsd ?? 0).toFixed(4)}, ${call.turns ?? 0} turns`, `- Time: ${formatDuration(call.wallMin)}`] : []),
+			...warnings.map((warning) => `- Warning: ${oneLine(warning)}`),
+			...(discarded.length ? [`- Discarded: ${discarded.map(oneLine).join(", ")}`] : []),
+			...removeWarning,
+		].join("\n");
+
+	const stopped = Boolean(call && reviewStopped(call));
+	const errored = Boolean(thrown || (call?.error && !stopped));
+	// A provider limit or a rejected key is handled as after any other model call the runner makes.
+	const down = errored && call ? await providerFailure({ shift: call, route, ticket, config, classify, clock, cooldowns, authBlocked }).catch(() => null) : null;
+	if (call) accumulateUsage(ticketUsage, call);
+	const dropEdited = "dropped: the focus call edited the ticket";
+	const dropChanged = "dropped: the focus call changed the ticket's branch or worktree";
+
+	if (failures.length) {
+		// No shift may run on files the call wrote (as after an advisor call, design §4.11).
+		const why = `the focus call's changes could not be undone: ${failureReason(failures[0].error, root)}`;
+		const state = await optional(() => workspace.branchState(ticket));
+		const kept = state?.worktree || state?.sha ? await optional(() => workspace.keep(ticket)) : undefined;
+		const approach = edited ? dropEdited : changed ? dropChanged : "not written (undo failed)";
+		await tracker.appendComment(ticket, [block(approach), ...(kept?.branch ? [`- Branch kept: ${kept.branch}`] : []), `- Stopped: ${why}`].join("\n"));
+		return { needsInfo: why };
+	}
+	if (stopped || checkStop(root)) {
+		await tracker.appendComment(ticket, block("not written (stopped)"));
+		return { stop: true };
+	}
+	if (errored) {
+		// Redacted as above: the token reaches GitHub on every `### Shift` report of the claim.
+		const first = failureReason(thrown ?? call.error, root);
+		await tracker.appendComment(ticket, block(`not written (error: ${down ?? first})`));
+		return { token: `skipped (error: ${first})` };
+	}
+
+	const parsed = parseFocusCall(call.text);
+	const checked = validateFocusCall(parsed, { root, catalog: claimed.catalog });
+	const record = (fields) => ({ by, inputs, approach: null, reads: [], skills: [], ...fields });
+	if (edited || changed) {
+		const none = edited ? dropEdited : dropChanged;
+		await tracker.appendComment(ticket, block(none, 0));
+		return { token: "dropped", record: record({ none }) };
+	}
+	if (checked.approach) {
+		await tracker.appendComment(ticket, block("written", checked.reads.length));
+		return { token: "new", record: record({ approach: checked.approach, reads: checked.reads, skills: checked.skills }) };
+	}
+	if (checked.quarantined) {
+		await tracker.appendComment(ticket, block("quarantined", checked.reads.length));
+		return { token: "quarantined", record: record({ none: "quarantined", reads: checked.reads, skills: checked.skills }) };
+	}
+	// No approach marker in a call the runner cut at its budget: cut, not silent.
+	const kind = call.handoff?.kind;
+	const why = parsed.approaches.length === 0 && kind ? (kind === "maxWallMin" ? "cut by the time limit" : `cut by its ${kind} limit`) : checked.why;
+	await tracker.appendComment(ticket, block(`not written (${why})`, checked.reads.length));
+	return { token: "none", record: record({ none: why, reads: checked.reads, skills: checked.skills }) };
+}
+
+/**
+ * The focus call's route (design §3.14): planned on `tier` as if the ticket were untyped and
+ * unrouted, like the advisor's, past cooling and full providers and models skipped for their key.
+ *
+ * With no model, the reason names a provider at its concurrency cap when the route planned as if
+ * every slot were free is on that provider (`<provider> at its concurrency limit`), so a busy
+ * provider in a parallel run is not reported as cooling or missing models. Else `no free model on
+ * <tier>`. The slot is taken right after, with nothing awaited, so this is where a full provider
+ * shows.
+ */
+function planFocusCall({ ticket, config, tier, authBlocked, cooldowns, now, slots }) {
+	const plan = (fullProviders) =>
+		planTicketShift({
+			ticket: { ...ticket, type: undefined, model: undefined, skills: [], budget: undefined },
+			config: { ...config, routing: {}, defaultTier: tier },
+			history: authBlocked.length ? { blockedModels: [...authBlocked] } : {},
+			cooldowns,
+			now,
+			fullProviders,
+		});
+	const full = slots ? slots.fullProviders() : [];
+	const planned = plan(full);
+	if (planned.model) return { route: planned };
+	const unslotted = full.length ? plan([]) : null;
+	if (unslotted?.model && full.includes(unslotted.provider)) return { why: `${unslotted.provider} at its concurrency limit` };
+	return { why: `no free model on ${tier ?? "the default tier"}` };
+}
+
+/**
+ * What the runner itself writes in the root checkout while a focus call runs, this worker or, in a
+ * parallel run, another (repo-relative paths, a directory without its trailing slash): never the
+ * call's doing. `logs/` holds the shift logs (the call's own first event makes
+ * `logs/<feature>/<NN>/`, and nothing asks a repo to ignore it), `STOP` is `shiftwork stop`'s, and
+ * the rest are the run state, the cooldowns, the GitHub sync state and the shared locks under
+ * `.shiftwork/` (legacy `.pi/`), with their temporary files. The config and the operator's prompt
+ * files there are not the runner's: a change to them is still named.
+ */
+const RUNNER_OUTPUT = [/^logs(?:\/|$)/, new RegExp(`^${STOP_FILE}$`), /^(?:\.shiftwork|\.pi)\/shiftwork(?:-(?:state|run|github)\.json|(?:-[^/]+)?\.lock)(?:\.[^/]*)?$/];
+
+/**
+ * The root checkout's paths whose status changed over a focus call: in `before` or in the status
+ * now (read twice before giving up), not in both. The ticket's own files and its focus file are
+ * left out (the runner writes them back itself), and so is {@link RUNNER_OUTPUT}. In a parallel
+ * run, other workers write their own tickets meanwhile: `rootStatus` already leaves `.scratch/`
+ * out, and a tracker kept elsewhere (OpenSpec's `openspec/`) is left out here, as the top
+ * directory of the ticket's own path.
+ */
+async function rootDifference({ root, ticket, claimed, parallel = 1, before, read }) {
+	let after = null;
+	for (let i = 0; i < 2 && after === null; i++) after = await read().catch(() => null);
+	if (!Array.isArray(after) || !Array.isArray(before)) return [];
+	const base = resolve(root);
+	const relativeOf = (p) => relative(base, resolve(p)).split(sep).join("/");
+	const spec = ticket.specPath ?? join(dirname(dirname(ticket.path)), "spec.md");
+	const own = [ticket.path, spec, join(dirname(ticket.path), "tasks.md"), claimed.stored].filter(Boolean).map(relativeOf);
+	const ticketPath = relativeOf(ticket.path);
+	const tracker = parallel > 1 && ticketPath.includes("/") && !ticketPath.startsWith("../") ? ticketPath.split("/")[0] : null;
+	const ours = (path) => {
+		const dir = path.replace(/\/$/, "");
+		if (RUNNER_OUTPUT.some((rule) => rule.test(dir))) return true;
+		if (tracker !== null && (dir === tracker || dir.startsWith(`${tracker}/`))) return true;
+		return own.some((p) => p === dir || p.startsWith(`${dir}/`));
+	};
+	const was = new Set(before);
+	const now = new Set(after);
+	return [...after.filter((p) => !was.has(p)), ...before.filter((p) => !now.has(p))].filter((p) => !ours(p));
+}
+
+/** Files kept for each identifier, after docs go last: as many as `buildFocus` points at by symbol. */
+const SYMBOL_FILES_PER_WORD = 3;
+/** A doc (`docs/guide.md`, `llms.txt`): it mentions an identifier, where code defines or uses it. */
+const isDocPath = (path) => /\.(md|mdx|markdown|txt|rst|adoc)$/i.test(path);
+
+/**
+ * The files that define or use the identifiers a ticket's head names in backticks (design §3.4,
+ * kind 2), each with the identifiers it was found by, for `buildFocus`'s symbol pointers.
+ *
+ * - `workspace.grepFiles` searches the root checkout (`git grep -l -w -F`, test files last), once
+ *   per identifier of `symbolWords`, all at once: it returns one flat list, which cannot say which
+ *   identifier found a file.
+ * - Docs come after the other files, test files included, before the first 3 of each identifier
+ *   are kept: paths sort `docs/` before `packages/` and `src/`, and a guide that only mentions a
+ *   name would otherwise take the place of the code that defines it. So every match is asked for
+ *   (`max: Infinity`; git lists them all anyway): any cap before the reorder would let enough
+ *   docs that sort first push the code out of the list.
+ * - Each identifier's first file comes before any identifier's second, in the head's order, so
+ *   the files that rank first for each name lead; a file found by two names comes once, with both.
+ * - None when the workspace lacks `grepFiles` (or there is no workspace), the same pattern as
+ *   `changedFiles`. A search that fails finds nothing: a symbol pointer is a help, never a reason
+ *   to fail the focus.
+ *
+ * @returns {Promise<{ path: string, words: string[] }[]>}
+ */
+async function grepSymbolFiles(workspace, head) {
+	if (typeof workspace?.grepFiles !== "function") return [];
+	const words = symbolWords(head);
+	const found = await Promise.all(
+		words.map(async (word) => {
+			try {
+				const files = await workspace.grepFiles([word], { max: Infinity });
+				if (!Array.isArray(files)) return [];
+				const paths = files.filter((file) => typeof file === "string" && file !== "");
+				return [...paths.filter((file) => !isDocPath(file)), ...paths.filter(isDocPath)].slice(0, SYMBOL_FILES_PER_WORD);
+			} catch {
+				return [];
+			}
+		}),
+	);
+	const byPath = new Map();
+	const rounds = Math.max(0, ...found.map((files) => files.length));
+	for (let rank = 0; rank < rounds; rank++) {
+		found.forEach((files, i) => {
+			if (rank >= files.length) return;
+			if (!byPath.has(files[rank])) byPath.set(files[rank], new Set());
+			byPath.get(files[rank]).add(words[i]);
+		});
+	}
+	return [...byPath].map(([path, by]) => ({ path, words: words.filter((word) => by.has(word)) }));
+}
+
+/** The `- Focus:` report line of a claim's focus; none when its arm is off. */
+function focusReportLines(claimed) {
+	return claimed ? [`- Focus: ${claimed.line}`] : [];
+}
+
+/**
+ * A shift prompt's focus options: for arm `on` (the block's or the ticket's) with focus found,
+ * `focusLines` filtered by the shift's route and the focus file's absolute path. The tracker's
+ * path is relative to the process cwd when `--dir` is (§3.5): a worktree shift, whose cwd is
+ * its worktree, needs it absolute. `shadow` and `control` put nothing in the prompt; neither
+ * does a focus that failed or found nothing. A focus whose file holds a focus call's approach
+ * (§3.14) adds `approach`: the prompt points at it, and never carries its text.
+ */
+function focusPrompt(claimed, route, root) {
+	if (claimed?.arm.arm !== "on" || !claimed.focus) return {};
+	const lines = focusLines(claimed.focus, route, { root });
+	const approach = Boolean(claimed.focus.approach?.text) && Boolean(claimed.path);
+	if (!lines.length && !approach) return {};
+	const options = claimed.path ? { focusLines: lines, focusPath: resolve(claimed.path) } : { focusLines: lines };
+	return approach ? { ...options, approach: true } : options;
+}
+
+/** A `### Shift` report; `extra` lines (what the shift was given, such as `- Skills:` and `- Focus:`) follow the Type line. */
+function shiftReport({ number, route, shift, verifyResult, decision, classificationNote, ticketUsage, extra = [] }) {
 	const lines = [`### Shift ${number} — ${route.backend} ${route.model} (${route.thinking})`];
 	if (route.typeSource === "jev") {
 		lines.push(`- Type: ${route.type} (jev)`);
 	} else if (classificationNote) {
 		lines.push(`- Type: ${route.type} (default); ${classificationNote}`);
 	}
+	lines.push(...extra);
 	lines.push(`- Ended: ${shift.stopReason ?? "unknown"}${shift.error ? `, error: ${shift.error}` : ""}`);
 	lines.push(
 		`- Usage: ${shift.usage.input} in / ${shift.usage.output} out tokens, $${shift.costUsd.toFixed(4)}, ${shift.turns} turns`,
