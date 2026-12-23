@@ -643,11 +643,11 @@ test("dashboardLayout: each list row's y and each tab label's span match the ren
 	assert.equal(layout.rows.at(-1).index, 39); // the cursor row, scrolled into view
 
 	// The tab labels' spans point at the labels on line 0, colour or not.
-	const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github"];
-	const LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cooldowns", log: "Log", resolved: "Resolved", github: "GitHub" };
+	const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github", "files"];
+	const LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cooldowns", log: "Log", resolved: "Resolved", github: "GitHub", files: "Files" };
 	const labelOf = (tab) => `${TABS.indexOf(tab) + 1} ${LABELS[tab]}`;
 	for (const color of [false, true]) {
-		const frame = dashboardLayout(state, { width: 120, height: 12, color }); // 120: the six-tab header needs the room
+		const frame = dashboardLayout(state, { width: 120, height: 12, color }); // 120: the seven-tab header needs the room
 		const header = stripSgr(frame.lines[0]);
 		assert.deepEqual(frame.tabs.map((t) => t.tab), TABS);
 		for (const span of frame.tabs) {
@@ -858,7 +858,7 @@ test("collectDashboardState: the GitHub tab's rows come from .shiftwork/shiftwor
 
 test("dashboard: the header shows dark-factory while a dark-factory runner is live", () => {
 	const run = { pid: 7, running: true, live: true, mode: "dark-factory", workers: [], summary: { resolved: 0, needsInfo: 0 } };
-	assert.match(renderDashboard({ ...base, run }).join("\n"), /6 GitHub · dark-factory/);
+	assert.match(renderDashboard({ ...base, run }).join("\n"), /7 Files · dark-factory/);
 	// A normal runner, or a finished one, shows no mode in the header.
 	assert.doesNotMatch(renderDashboard({ ...base, run: { ...run, mode: null } }).join("\n"), /GitHub · dark-factory/);
 	assert.doesNotMatch(renderDashboard({ ...base, run: { ...run, live: false } }).join("\n"), /GitHub · dark-factory/);
@@ -1087,7 +1087,7 @@ test("shiftwork tui --help describes the tabs and keys", async () => {
 	assert.match(stdout, /Agents/);
 	assert.match(stdout, /Cooldowns/);
 	assert.match(stdout, /Log/);
-	assert.match(stdout, /1–6/);
+	assert.match(stdout, /1–7/);
 	assert.match(stdout, /Resolved/);
 	assert.match(stdout, /GitHub/);
 	assert.match(stdout, /g toggles dark-factory/);

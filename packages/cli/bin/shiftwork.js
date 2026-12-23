@@ -27,16 +27,20 @@ Usage:
   shiftwork run [options]       Work the frontier until nothing is left
   shiftwork tui [--once] [--dir <path>]
                                 Full-screen dashboard: Queue, Agents, Cooldowns, Log, Resolved,
-                                GitHub (1–6, tab); n runs the selected ticket, r runs, s stops,
-                                d dry-runs, p pauses a feature, a annotates the ticket or spec
-                                under the cursor in the browser, / searches, g dark-factory
-  shiftwork annotate [<file.md> | <dir>] [--list] [--no-open] [--port <n>] [--dir <path>]
+                                GitHub, Files (1–7, tab); n runs the selected ticket, r runs,
+                                s stops, d dry-runs, p pauses a feature, a annotates the ticket
+                                or spec under the cursor in the browser, / searches, g
+                                dark-factory; Files lists the markdown files to open there
+  shiftwork annotate [<file.md> | <dir>] [--list | --search "<query>"] [--no-open] [--port <n>] [--dir <path>]
                                 Read a markdown file (a spec, a ticket, a doc) in the browser
                                 and mark it up: select text, then comment, question, delete,
                                 verify, unclear or replace; f finds the selection in this file
                                 and the others. The annotations are saved in the document, in
                                 a block at its end, and printed when Done is pressed (Ctrl-C
-                                does the same); --list prints the ones already in the files
+                                does the same); --list prints the ones already in the files;
+                                --search prints the places in the files that answer a query,
+                                the best first, a mistyped word forgiven (and by meaning with
+                                an embedding model: shiftwork annotate --help)
   shiftwork logs [<feature>/<NN>] [-f|--follow] [--raw] [--all] [--dir <path>]
                                 Read the agents' shift logs: the live runner's workers (else
                                 the latest log), or one ticket's current attempt (--all: every

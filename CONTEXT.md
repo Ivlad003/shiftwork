@@ -172,6 +172,10 @@ _Avoid_: review (that is the review shift), review comment, feedback, markup, hi
 The part of a document that holds its annotations: one block at its end between `<!-- shiftwork:annotations -->` markers, under `## Comments` in a ticket. An agent acts on an item and deletes it; an empty block is deleted.
 _Avoid_: review file, sidecar, comments (those are a ticket's `## Comments`)
 
+**Embedding model**:
+The model that turns text into vectors for the search by meaning of `shiftwork annotate`, named in the config's `embeddings`. It ranks places in the markdown files; it works no shift and is in no tier.
+_Avoid_: RAG model, search model, model (alone, that is a shift's model)
+
 **Skill group**:
 A named set of skills that is granted together.
 _Avoid_: bundle, pack

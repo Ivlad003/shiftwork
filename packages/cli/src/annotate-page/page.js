@@ -37,7 +37,7 @@ function el(tag, props = {}, ...children) {
 		else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
 		else node.setAttribute(key, value === true ? "" : value);
 	}
-	node.append(...children);
+	node.append(...children.filter((child) => child != null && child !== false));
 	return node;
 }
 
@@ -429,7 +429,7 @@ function showDoc(doc, fresh) {
 	paint();
 }
 
-async function openDoc(path, { line, find, anchorId, keepStatus } = {}) {
+async function openDoc(path, { line, until, find, anchorId, keepStatus } = {}) {
 	const doc = await api("GET", `/api/doc?path=${encodeURIComponent(path)}`);
 	state.path = path;
 	state.active = -1;
@@ -444,7 +444,7 @@ async function openDoc(path, { line, find, anchorId, keepStatus } = {}) {
 	showDoc(doc, true);
 	renderFiles();
 	$("file-list").querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
-	if (line) goToLine(line);
+	if (line) goToLine(line, until);
 	else if (anchorId) headingOf(anchorId)?.scrollIntoView();
 }
 
@@ -464,9 +464,15 @@ function renderContents() {
 	if (!state.doc.headings.length) $("contents").append(el("p", { class: "hint", text: "This document has no headings." }));
 }
 
-/** Scroll to source line `line`: to the search match on or after it when there is one, else to its block. */
-function goToLine(line) {
-	const hit = state.find.hits.findIndex((h) => linesOf(h.start, h.end)[0] >= line);
+/**
+ * Scroll to source line `line`: to the search match on or after it when there is one (no
+ * further than line `until`, when given), else to its block.
+ */
+function goToLine(line, until = Infinity) {
+	const hit = state.find.hits.findIndex((h) => {
+		const at = linesOf(h.start, h.end)[0];
+		return at >= line && at <= until;
+	});
 	if (hit >= 0) return goToHit(hit);
 	const block = [...article.querySelectorAll("[data-l]")].findLast((node) => Number(node.dataset.l) <= line);
 	if (!block) return;
@@ -649,14 +655,32 @@ function search(query, { wait = 0 } = {}) {
 	const turn = ++searches;
 	state.find.found = null;
 	if (squash(query).length < 2) return $("results").replaceChildren(el("p", { class: "hint", text: query ? "Type at least two characters." : "" }));
-	searchTimer = setTimeout(async () => {
+	const ask = async () => {
 		try {
 			const found = await api("GET", `/api/search?q=${encodeURIComponent(query)}`);
-			if (turn === searches) renderResults(found, query);
+			if (turn !== searches) return;
+			renderResults(found, query);
+			// The documents are still being embedded: ask again, the answer gets better.
+			if (found.semantic?.state === "indexing") searchTimer = setTimeout(ask, 1500);
 		} catch (error) {
 			report(error);
 		}
-	}, wait);
+	};
+	searchTimer = setTimeout(ask, wait);
+}
+
+/** What the best matches were ranked by, for their heading. */
+function rankedBy(semantic) {
+	switch (semantic?.state) {
+		case "ready":
+			return { text: "by words and meaning", title: `Meaning: ${semantic.model}` };
+		case "indexing":
+			return { text: `by words · meaning ${semantic.done}/${semantic.total}`, title: `Embedding the documents with ${semantic.model}` };
+		case "error":
+			return { text: "by words · meaning failed", title: semantic.error };
+		default:
+			return { text: "by words", title: 'Search by meaning is off: set "embeddings" in .shiftwork/shiftwork.json to turn it on' };
+	}
 }
 
 function renderResults(found, query) {
@@ -671,7 +695,28 @@ function renderResults(found, query) {
 			el("span", { class: "line", text: `L${result.line}` }),
 			el("span", { class: "snippet" }, result.before, el("mark", { text: result.match }), result.after),
 		);
-	const rows = [el("div", { class: "group", text: `This file · ${here.length}` })];
+	const rows = [];
+	const { hits = [], corrected, semantic } = found;
+	if (hits.length || semantic) {
+		const by = rankedBy(semantic);
+		rows.push(el("div", { class: "group", title: by.title, text: `Best matches · ${by.text}` }));
+		if (corrected) rows.push(el("p", { class: "hint", text: `Read as: ${corrected}` }));
+		if (semantic?.state === "error") rows.push(el("p", { class: "hint", text: `Search by meaning failed: ${semantic.error}` }));
+		if (!hits.length) rows.push(el("p", { class: "hint", text: "Nothing close." }));
+		for (const hit of hits) {
+			const open = () => (hit.path === state.path ? goToLine(hit.line, hit.end) : openDoc(hit.path, { line: hit.line, until: hit.end }).catch(report));
+			rows.push(
+				el(
+					"button",
+					{ type: "button", class: "result ranked", onclick: open },
+					el("span", { class: "where" }, el("span", { class: "path", text: hit.path === state.path ? `L${hit.line}` : `${hit.path}:${hit.line}` }), hit.by === "meaning" ? el("span", { class: "by", text: "meaning", title: "Found by its meaning, not its words" }) : null),
+					hit.heading ? el("span", { class: "section", text: hit.heading }) : null,
+					el("span", { class: "snippet" }, hit.before, hit.match ? el("mark", { text: hit.match }) : null, hit.after),
+				),
+			);
+		}
+	}
+	rows.push(el("div", { class: "group", text: `This file · ${here.length}` }));
 	for (const result of here) rows.push(row(result, () => goToLine(result.line)));
 	rows.push(el("div", { class: "group", text: `Other files · ${others.length}${truncated ? "+" : ""}` }));
 	let path = null;
@@ -810,14 +855,18 @@ async function refresh() {
 
 const report = (error) => setStatus(error.message, true);
 
+/** The document the address names: `#/path/to/file.md`, with `?L=<line>` after it for a place in it. */
 const pathFromHash = () =>
 	location.hash.startsWith("#/")
 		? location.hash
 				.slice(2)
+				.split("?")[0]
 				.split("/")
 				.map((part) => decodeURIComponent(part))
 				.join("/")
 		: null;
+
+const lineFromHash = () => Number(new URLSearchParams(location.hash.split("?")[1] ?? "").get("L")) || undefined;
 
 async function start() {
 	buildPopover();
@@ -860,13 +909,14 @@ async function start() {
 	addEventListener("focus", refresh);
 	addEventListener("hashchange", () => {
 		const path = pathFromHash();
-		if (path && path !== state.path) openDoc(path).catch(report);
+		const line = lineFromHash();
+		if (path && (path !== state.path || line)) openDoc(path, { line }).catch(report);
 	});
 
 	await loadFiles();
 	const path = pathFromHash() ?? state.files.find((file) => file.annotations)?.path ?? state.files[0]?.path;
 	if (!path) return setStatus("No markdown files here.");
-	await openDoc(path);
+	await openDoc(path, { line: lineFromHash() });
 	if (!window.CSS?.highlights) setStatus("This browser does not paint marks in the text; they are listed on the right.");
 }
 

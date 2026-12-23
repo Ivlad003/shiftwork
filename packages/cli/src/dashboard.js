@@ -5,7 +5,8 @@ import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, R
 import { formatBudget } from "./dry-run.js";
 import { readIssueState } from "./github-import.js";
 import { parsePostKey } from "./github-post.js";
-import { githubRows, keptTicketSearch, queueRows, TABS, ticketStatusColumn } from "./tui-controls.js";
+import { listMarkdown } from "./annotate-docs.js";
+import { fileRows, githubRows, keptTicketSearch, queueRows, TABS, ticketStatusColumn } from "./tui-controls.js";
 
 // queueRows' `resolved` option: "skip" is the Queue tab's view, "only" the Resolved tab's, null the plain frame's.
 
@@ -15,7 +16,7 @@ const LOG_TAIL = 8;
 /** How much of a shift log's end the dashboard reads each second: plenty for LOG_TAIL lines. */
 export const LOG_TAIL_BYTES = 64 * 1024;
 
-const TAB_LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cooldowns", log: "Log", resolved: "Resolved", github: "GitHub" };
+const TAB_LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cooldowns", log: "Log", resolved: "Resolved", github: "GitHub", files: "Files" };
 
 /** The keys every tab shares, the footer's second line. */
 export const GLOBAL_KEYS = "r run · s stop · d dry-run · f filter · g dark-factory · q quits";
@@ -30,6 +31,8 @@ const SEARCH_KEYS = {
 	list: "letters add to the query · backspace delete · tab scope · enter keep · esc clear",
 	ticket: "letters add to the query · backspace delete · enter keep · esc clear",
 	kept: "enter next match · esc clear",
+	files: "letters filter the file names · backspace delete · tab search the content · enter keep · esc clear",
+	content: "letters add to the query · backspace delete · tab filter the names · enter search · esc clear",
 };
 
 // Plain SGR codes, applied after fit() clips a line, so escapes are never cut and width counts visible columns.
@@ -66,6 +69,7 @@ const TAB_KEYS = {
 	log: "↑↓ move",
 	resolved: "↑↓ move · ←→ fold · enter open · a annotate · esc back",
 	github: "↑↓ move · enter open in queue",
+	files: "↑↓ move · ←→ fold · enter open in the browser · / filter names, tab: search content · esc back",
 };
 
 /** The issue statuses the GitHub tab's state column shows, derived from the feature's tickets. */
@@ -78,7 +82,9 @@ const NEEDS_INFO = "needs-info";
  * first live worker's), plus, when details are open (`view.details`), that ticket's
  * body as `ticketDetails` (the What-to-build line and the latest shift report) —
  * and the GitHub tab's rows (`github`, from `.shiftwork/shiftwork-github.json` and the
- * tickets). A missing run state, log or issue state yields null/empty, never a throw.
+ * tickets), and, while the Files tab is open (`view.tab`), the repo's markdown files (`files`,
+ * else null: the walk is not worth a second's frame nobody looks at). A missing run state, log
+ * or issue state yields null/empty, never a throw.
  */
 export async function collectDashboardState(root, { now = new Date(), logTail = LOG_TAIL, view = {} } = {}) {
 	const tracker = await openRepoTracker(root);
@@ -92,7 +98,8 @@ export async function collectDashboardState(root, { now = new Date(), logTail = 
 	const log = await tailShiftLog(root, run, logTail, view.selectedWorker ?? null);
 	const ticketDetails = view.details ? await readTicketDetails(tickets, view.details) : null;
 	const github = await readGithubIssues(root, tickets);
-	return { now, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github };
+	const files = view.tab === "files" ? await listMarkdown(root).catch(() => []) : null;
+	return { now, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github, files };
 }
 
 /**
@@ -499,7 +506,7 @@ function renderSized(state, height) {
  * `enter` jumps to the next match and `esc` clears the search (tui-polish/09).
  */
 function footerKeys(state, tab) {
-	if (state.search?.editing) return state.search.scope === "ticket" ? SEARCH_KEYS.ticket : SEARCH_KEYS.list;
+	if (state.search?.editing) return SEARCH_KEYS[state.search.scope] ?? SEARCH_KEYS.list;
 	if (keptTicketSearch(state)) return SEARCH_KEYS.kept;
 	return TAB_KEYS[tab];
 }
@@ -511,7 +518,7 @@ function footerKeys(state, tab) {
  */
 function tabBody(state, tab, height, now) {
 	if (height <= 0) return { lines: [], cursor: -1, redRows: [], rows: [] };
-	const cursor = { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, ...(state.cursor ?? {}) };
+	const cursor = { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, files: 0, ...(state.cursor ?? {}) };
 	const plain = (lines) => ({ lines: lines.slice(0, height), cursor: -1, redRows: [], rows: [] });
 	/** The hit rows of a list window: each of its lines is one row of the tab's rows, from `start`. */
 	const hitRows = (window, shift = 0) => window.lines.map((_, j) => ({ i: shift + j, index: window.start + j }));
@@ -573,9 +580,55 @@ function tabBody(state, tab, height, now) {
 			const rows = issues.map((issue, i) => `${i === at ? ">" : " "} ${githubIssueRow(issue)}`.trim());
 			return underHead(head, scrolled(rows, at, height - 1));
 		}
+		case "files": {
+			const found = fileRows(state, state);
+			const head = [filesHead(state, found)];
+			if (!found.length) return plain(head);
+			const at = clampCursor(cursor.files, found.length);
+			const rows = found.map((row, i) => `${i === at ? ">" : " "} ${fileRow(row)}`);
+			return underHead(head, scrolled(rows, at, height - 1));
+		}
 		default:
 			return { lines: [], cursor: -1, redRows: [] };
 	}
+}
+
+/**
+ * The Files tab's head line: how many markdown files there are (or match the name filter), or
+ * what the content search was, how many places it found and what ranked them — words alone, or
+ * the embedding model's meaning too.
+ */
+function filesHead(state, rows) {
+	const found = state.docSearch;
+	if (found) {
+		if (found.pending) return `Search "${found.query}": searching…`;
+		const semantic = found.semantic ?? { state: "off" };
+		const by =
+			semantic.state === "ready"
+				? `by words and meaning (${semantic.model})`
+				: semantic.state === "indexing"
+					? `by words · meaning ${semantic.done}/${semantic.total} embedded, search again for more`
+					: semantic.state === "error"
+						? `by words · meaning failed: ${semantic.error}`
+						: "by words";
+		const read = found.corrected ? ` · read as "${found.corrected}"` : "";
+		return `Search "${found.query}": ${rows.length ? `${rows.length} ${rows.length === 1 ? "place" : "places"}` : "nothing found"} · ${by}${read}`;
+	}
+	if (state.files == null) return "Files: reading…";
+	const query = state.search?.scope === "files" ? String(state.search.query ?? "").trim() : "";
+	if (query) return `Files: ${rows.length} of ${state.files.length} match "${query}"`;
+	if (!state.files.length) return "Files: no markdown files here";
+	return `Files: ${state.files.length} markdown ${state.files.length === 1 ? "file" : "files"}`;
+}
+
+/** One Files row: a directory with its fold mark and file count, a file under it, or a place a search found. */
+function fileRow(row) {
+	const indent = "  ".repeat(row.depth ?? 0);
+	if (row.kind === "dir") return `${indent}${row.open ? "▾" : "▸"} ${row.name}/ ${row.count}`;
+	if (row.kind === "file") return `${indent}  ${row.name}`;
+	const last = row.heading ? row.heading.split(" › ").at(-1) : "";
+	const heading = last ? ` · ${last.length > 40 ? `${last.slice(0, 39)}…` : last}` : "";
+	return `${row.path}:${row.line}${heading}${row.by === "meaning" ? " · by meaning" : ""} · ${row.before}${row.match}${row.after}`;
 }
 
 function clampCursor(cursor, length) {
@@ -641,6 +694,7 @@ function searchLine(state) {
 /** The search prompt's scope as the header shows it. */
 function searchScopeLabel(search) {
 	if (search.scope === "feature") return search.feature ? `feature ${search.feature}` : "feature";
+	if (search.scope === "files") return "file names";
 	return search.scope;
 }
 

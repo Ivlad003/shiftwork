@@ -109,6 +109,7 @@ A ticket without a `Type` gets `defaultType`, unless Jev (a small classifier mod
 | `landRetries` | While a parallel landing keeps moving the target, the runner rebases onto it, re-runs Verify and lands again, this many rounds (default 5). Past it the ticket goes to `needs-info`, the branch kept. |
 | `parallel` | How many frontier tickets the runner works at once (default 1). Above 1 needs `"worktree": { "enabled": true }`: every parallel ticket gets its own worktree. |
 | `concurrency` | Caps the shifts running at once per provider, e.g. `{ "ollama": 1 }` for a single GPU. A full provider is skipped like a cooling one. The keys are the cooldown keys: `ollama`, `claude`, `opencode:opencode-go`. |
+| `embeddings` | The embedding model behind the search by meaning of `shiftwork annotate`: `{ "url": "http://localhost:11434/v1", "model": "bge-m3" }`, plus `keyEnv`, `queryPrefix`, `documentPrefix` (section 7, [Reading and annotating a document](#reading-and-annotating-a-document-shiftwork-annotate)). Absent or `false`: the search goes by words. The runner does not use it. |
 
 ### Model profiles
 
@@ -419,6 +420,7 @@ npx shiftwork feature resume signup    # thaw it: its tickets return to the fron
 npx shiftwork tui                      # live dashboard
 npx shiftwork logs -f                  # follow what the live agents are doing
 npx shiftwork annotate .scratch/signup/spec.md   # read a spec in the browser and mark it up for an agent
+npx shiftwork annotate --search "budget ran out" # the places in the markdown files that answer it, typos forgiven
 npx shiftwork stop                     # the live runner hands off and exits (writes STOP)
 npx shiftwork stop --dark-factory --wait   # stop only a dark-factory runner and wait until it has
 npx shiftwork tickets check signup     # planning gate: are this feature's tickets workable?
@@ -446,7 +448,7 @@ With no ticket it shows the live runner's workers, each at its current shift log
 
 ### Reading and annotating a document: `shiftwork annotate`
 
-`shiftwork annotate [<file.md> | <dir>] [--no-open] [--port <n>] [--dir <path>]` opens a markdown file — a spec, a ticket, a doc — rendered in your browser, where you mark it up for an agent. It starts a page on `127.0.0.1` (a free port, or `--port`), prints its address to stderr and opens it on the file; a directory opens its `spec.md`, else its first markdown file; with no path the page opens on the first file that has annotations, else the first file. The left side lists the repo's markdown files (filter by name, or show only the ones with annotations) and the document's contents; `node_modules`, `.git` and dot-directories other than `.scratch` are not listed. A link to another markdown file of the repo opens it in the page.
+`shiftwork annotate [<file.md> | <dir>] [--no-open] [--port <n>] [--dir <path>]` (also `--list` and `--search "<query>"`, below) opens a markdown file — a spec, a ticket, a doc — rendered in your browser, where you mark it up for an agent. It starts a page on `127.0.0.1` (a free port, or `--port`), prints its address to stderr and opens it on the file; a directory opens its `spec.md`, else its first markdown file; with no path the page opens on the first file that has annotations, else the first file. The left side lists the repo's markdown files (filter by name, or show only the ones with annotations) and the document's contents; `node_modules`, `.git` and dot-directories other than `.scratch` are not listed. A link to another markdown file of the repo opens it in the page.
 
 **Marking.** Select text and a small bar appears under it. Pick a type there or press its key:
 
@@ -461,7 +463,24 @@ With no ticket it shows the live runner's workers, each at its current shift log
 
 `delete`, `verify` and `unclear` are one key each; you can add a note to any annotation later from its card on the right (`Add a note`). `Enter` saves a note, `Shift+Enter` starts a new line, `Esc` cancels. **Note on the whole document** adds a comment or a question that quotes nothing. Each type has its own colour in the text (a delete is struck through, a verify has a wavy underline); a click on marked text selects its card, a click on a card scrolls to its text, `×` removes the annotation.
 
-**Finding.** `f` searches for the selection, `/` puts the cursor in the search field. Matches in the open file are highlighted (`Enter` jumps to the next, `Shift+Enter` to the previous); under them the results list **This file** and **Other files**, each with its line and the text around it, and a click on a result in another file opens that file at the match. The search reads markdown as a reader does — case, line breaks, emphasis marks, backticks and link targets do not matter — so text selected in the page is found in the source of the other files.
+**Finding.** `f` searches for the selection, `/` puts the cursor in the search field. Matches in the open file are highlighted (`Enter` jumps to the next, `Shift+Enter` to the previous). The results come in two parts:
+
+- **Best matches** — the places in all the files that answer the query, the best first, each with its file and line, the headings it sits under and the text around the match. This search is forgiving: a mistyped word (`cooldwn`, `бюждет`) and another form of a word (`ticket` / `tickets`, `тікет` / `тікетів`) still match, and a place that has more of the query's words ranks higher. When a word was read as another, a **Read as** line says how. With an embedding model set (below), places that say the same in other words are found too, and marked `meaning`.
+- **This file** and **Other files** — every place the text stands exactly as typed, each with its line and the text around it. This part reads markdown as a reader does — case, line breaks, emphasis marks, backticks and link targets do not matter — so text selected in the page is found in the source of the other files.
+
+A click on a result opens its file at that place.
+
+**Search by meaning.** By default the search goes by words, and nothing leaves your machine. To also rank by meaning — a query finds a passage that shares no word with it, in another language too if the model knows both — name an embedding model in `.shiftwork/shiftwork.json`:
+
+```json
+"embeddings": { "url": "http://localhost:11434/v1", "model": "bge-m3" }
+```
+
+- `url` is the address of any server that answers `POST <url>/embeddings` as OpenAI's does: Ollama (`ollama pull bge-m3`, then the address above), LM Studio, llama.cpp, vLLM, OpenRouter, OpenAI. `model` is the embedding model's name there. A multilingual model (`bge-m3`, `multilingual-e5-*`) suits a repo with documents in two languages.
+- `keyEnv` names the environment variable that holds the server's key (`"keyEnv": "OPENAI_API_KEY"`); the key itself is never written in the config. `queryPrefix` and `documentPrefix` are for models that want one (`"query: "` / `"passage: "` for the e5 family).
+- `SHIFTWORK_EMBEDDINGS_URL`, `SHIFTWORK_EMBEDDINGS_MODEL` and `SHIFTWORK_EMBEDDINGS_KEY` set or override the same from the environment; `SHIFTWORK_EMBEDDINGS_URL=off` (or `"embeddings": false`) turns it off.
+
+With it set, **the text of the repo's markdown files is sent to that server** — pick a local one for documents that must not leave the machine. The files are cut into chunks along their headings and each chunk is embedded once, in the background: the results' heading shows `meaning 120/391` while that runs, and a search meanwhile uses the chunks embedded so far. The vectors are kept in your cache directory (`~/Library/Caches/shiftwork` on macOS, `$XDG_CACHE_HOME/shiftwork` or `~/.cache/shiftwork` elsewhere; `SHIFTWORK_CACHE_DIR` moves it), one file per repo and model, never in the repo; only a chunk whose text changed is embedded again. If the server cannot be reached, the search goes by words and says why.
 
 **Where the annotations live.** In the document itself, in one block at its end, rewritten on every change:
 
@@ -489,6 +508,7 @@ The page changes nothing else in the file. `L` numbers are lines of the file; a 
 - Any agent that reads the file reads the block, and the block says what to do: act on each item, then delete it; delete the block once it is empty.
 - The command runs until you press **Done** in the page (or `Ctrl-C` in the terminal), then prints the annotations of the files you marked, and of the file it opened, to stdout, in the same form with each file's path above its items. An agent that ran `shiftwork annotate <file>` for you reads them as the command's result.
 - `shiftwork annotate --list [<file.md> | <dir>]` prints the annotations already in the files (all of them, or under the path) and exits; `No annotations.` when there are none.
+- `shiftwork annotate --search "<query>" [<file.md> | <dir>] [--limit <n>] [--json]` runs the same **Best matches** search without the page and exits: `path:line  headings`, then the text around the match, ten places unless `--limit` says otherwise, all files or those under the path. An agent can use it to find where the documents speak of something before it reads them.
 - **Copy annotations** in the page copies the same text for every file, to paste into a conversation.
 
 When you open the page again after the document changed, each annotation finds its quote again and takes the new line numbers at the next save. One whose text is gone stays in the list, marked as no longer where it was, until you remove it.
@@ -521,7 +541,7 @@ You only steer by hand when you want a different order: `run --feature <name>` (
 
 ### What the TUI does
 
-Six full-screen tabs (`1`–`6`, or `tab` to cycle): **Queue**, **Agents**, **Cooldowns**, **Log**, **Resolved**, **GitHub**. A header shows the tabs, the last notice and, while a dark-factory runner is live, `dark-factory`; a footer shows the keys of the current tab. The interactive view uses the terminal's alternate screen, fits its height and redraws on resize. It is in colour: the cursor row is highlighted across the full width, the status column is coloured (done green, working cyan, next bold, waits dim, needs you yellow), the `● model` marker of a live worker is cyan, cooldown rows are red, the active tab label is bold and the notice is yellow. Set `NO_COLOR` to turn colour off; `tui --once` and the plain-text fallback stay colourless — with the same status-column words. The mouse works in the interactive view: click a tab label to switch tabs, click a row to move the cursor there — a click on the row already under the cursor opens it, like `enter` — and the wheel moves the cursor. Without pi-tui, a plain-text fallback prints a frame every second; the same keys work there where they make sense (no mouse there).
+Seven full-screen tabs (`1`–`7`, or `tab` to cycle): **Queue**, **Agents**, **Cooldowns**, **Log**, **Resolved**, **GitHub**, **Files**. A header shows the tabs, the last notice and, while a dark-factory runner is live, `dark-factory`; a footer shows the keys of the current tab. The interactive view uses the terminal's alternate screen, fits its height and redraws on resize. It is in colour: the cursor row is highlighted across the full width, the status column is coloured (done green, working cyan, next bold, waits dim, needs you yellow), the `● model` marker of a live worker is cyan, cooldown rows are red, the active tab label is bold and the notice is yellow. Set `NO_COLOR` to turn colour off; `tui --once` and the plain-text fallback stay colourless — with the same status-column words. The mouse works in the interactive view: click a tab label to switch tabs, click a row to move the cursor there — a click on the row already under the cursor opens it, like `enter` — and the wheel moves the cursor. Without pi-tui, a plain-text fallback prints a frame every second; the same keys work there where they make sense (no mouse there).
 
 | Tab | It shows | Keys |
 |---|---|---|
@@ -531,6 +551,7 @@ Six full-screen tabs (`1`–`6`, or `tab` to cycle): **Queue**, **Agents**, **Co
 | Log | Tail of the selected agent's shift log (else the first live worker's) | `↑↓`/`j k` move |
 | Resolved | The features whose tickets are all resolved, with the same rows (folders, tickets), cursor, fold and `enter` → details as the Queue; `n` there is refused — the ticket's status is resolved | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `a` annotate · `esc` back |
 | GitHub | The issues `run --dark-factory` imported (`.shiftwork/shiftwork-github.json`): `#<N> <title> · <feature> · <state>`, where the state — planning, working, needs-info, done, closed — comes from the feature's tickets, plus the time of the last sync | `↑↓`/`j k` move · `enter` opens the issue's feature in the Queue tab |
+| Files | The repo's markdown files as a tree — directories closed at first, each with its file count (`▸ docs/ 14`); `node_modules`, `.git` and dot-directories other than `.scratch` are left out. With a name filter: the matching files, flat. After a content search: the places it found, `path:line · heading · text` | `↑↓`/`j k` move · `←→` close/open a directory · `enter` open a directory, or the file in the browser · `a` the same for a file · `/` filter by name, `tab` there: search the content · `esc` back |
 
 Every tab also: `r` start a detached runner (a second `r` while one is live is refused) · `s` stop with handoff · `d` dry-run · `f` filter by feature · `g` toggle dark-factory (starts `shiftwork run --dark-factory` detached when no runner is live, writes STOP when one is) · `q` quit. `/` searches on the Queue and Resolved tabs and inside an open ticket's details. `n` starts `shiftwork run --ticket <feature>/<NN>` detached, like `r`; it is refused when the cursor is not on a ready frontier ticket or a runner is already live — and with `feature <feature> is paused (p resumes it)` while its feature is paused. While a ticket's details are open, `n` and `p` act on that ticket and its feature, and the cursor, fold and wheel keys do nothing until `esc` closes the details. `p` (Queue and Resolved) pauses or resumes the feature under the cursor — its folder row or one of its ticket rows: the notice says `⏸ <feature> paused` or `▶ <feature> resumed`, and the next frame (once a second) shows the frontier without the paused feature's tickets. It works while a runner is live: the current shift finishes and lands, the runner takes no further ticket of the feature. `tui --once` and the plain-text fallback keep listing every feature, resolved ones included, in the old all-in-one frame.
 
@@ -551,6 +572,8 @@ Every tab also: `r` start a detached runner (a second `r` while one is live is r
 The details view opens with the same label on its first line, plus a `Reason:` line for a needs-you ticket.
 
 `/` opens a **search prompt** (the header shows it on its own line as `/ <query> · <scope>`, and the footer swaps in the search keys while you type — a kept list filter brings the tab's keys back, a kept details search keeps its own: `enter next match · esc clear`). On the Queue or Resolved tab it filters the list to tickets whose number or title contains the query — case-insensitive — keeping their feature rows and clamping the cursor to what is left; `tab` toggles the scope between all features and the feature under the cursor when the prompt opened, `enter` stops typing and keeps the filter, `esc` clears it. With a ticket's details open, `/` searches inside the details instead: every match is highlighted (`[…]` brackets, reverse video in colour); `enter` first stops typing and keeps the search (the footer says `enter keep` while you type), and `enter` again scrolls to the next match. While you type, letters — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits included — go into the query, not their usual commands; Ctrl-C still quits.
+
+The **Files** tab opens any markdown file of the repo in that page, not only tickets and specs. `/` there filters the files by name as you type: every word must be in the path, as typed, mistyped (`giude`), or as letters of the file's name in order (`gdmd`); `enter` keeps the filter and the next `enter` opens the file under the cursor. `tab` in the prompt switches it to the files' content: type a query and press `enter`, and the tab lists the places that answer it, the best first — the **Best matches** search of `shiftwork annotate`, typos forgiven, by meaning too when `embeddings` is set (the head line says `by words` or `by words and meaning (<model>)`, and how a mistyped query was read). `enter` on a place opens its file at that line; `esc` goes back to the tree.
 
 `a` on the Queue or Resolved tab opens the document under the cursor — a ticket row's ticket, a feature row's `spec.md` — in the browser, to read and annotate it ([`shiftwork annotate`](#reading-and-annotating-a-document-shiftwork-annotate)); the notice shows the page's address, and the page stops when the TUI quits.
 

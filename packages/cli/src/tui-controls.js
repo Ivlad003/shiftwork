@@ -6,12 +6,13 @@ import { fileURLToPath } from "node:url";
 import { openRunState, READY, RESOLVED } from "shiftwork-core";
 import { collectDryRunLines } from "./dry-run.js";
 import { featurePauseCommand } from "./feature-pause.js";
+import { termMatch, tokenize } from "./search-index.js";
 
 /** The keys the TUI handles: r run · s stop (with handoff) · d dry-run · f feature filter · g dark-factory · p pause · a annotate · / search · q quit. */
 export const TUI_KEYS = ["r", "s", "d", "f", "g", "p", "a", "/", "q", "\x03"];
 
-/** The six tabs, switched with `1`–`6` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2) and GitHub (github-watch). */
-export const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github"];
+/** The seven tabs, switched with `1`–`7` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2), GitHub (github-watch) and Files (the repo's markdown files, opened in `shiftwork annotate`). */
+export const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github", "files"];
 
 const ARROWS = { A: "up", B: "down", C: "right", D: "left" };
 
@@ -175,7 +176,105 @@ export function githubRows(dashboard) {
 	return [...(dashboard?.github?.issues ?? [])].sort((a, b) => Number(a.number) - Number(b.number));
 }
 
-/** The rows one tab's cursor moves over: the Queue's and the Resolved tab's folders and tickets, the live shifts, the cooldowns, the log lines, the GitHub issues. */
+/**
+ * The rows the Files tab shows and its cursor moves over. Three shapes, one at a time:
+ *
+ * - the places a content search found (`view.docSearch.hits`): `{ kind: "hit", path, line, heading, before, match, after, by }`;
+ * - under a file-name filter (a `files`-scoped search with a query): the matching files, the
+ *   closest first, as `{ kind: "file", path, name: path, depth: 0 }`;
+ * - else the tree of `dashboard.files` (the repo's markdown files, as `listMarkdown` orders
+ *   them): `{ kind: "dir", path, name, depth, open, count }` rows and, under an open directory,
+ *   its `{ kind: "file", path, name, depth }` rows. Directories start closed; `view.openDirs`
+ *   lists the open ones.
+ *
+ * Pure, and shared with rendering.
+ */
+export function fileRows(dashboard, view) {
+	if (view?.docSearch?.hits) return view.docSearch.hits.map((hit) => ({ kind: "hit", ...hit }));
+	const files = dashboard?.files ?? [];
+	const query = fileNameQuery(view);
+	if (query) return matchFiles(files, query).map((path) => ({ kind: "file", path, name: path, depth: 0 }));
+	const open = new Set(view?.openDirs ?? []);
+	const counts = new Map();
+	for (const path of files) {
+		const parts = path.split("/");
+		for (let depth = 1; depth < parts.length; depth++) {
+			const dir = parts.slice(0, depth).join("/");
+			counts.set(dir, (counts.get(dir) ?? 0) + 1);
+		}
+	}
+	const rows = [];
+	const listed = new Set();
+	for (const path of files) {
+		const parts = path.split("/");
+		let hidden = false;
+		for (let depth = 1; depth < parts.length && !hidden; depth++) {
+			const dir = parts.slice(0, depth).join("/");
+			if (!listed.has(dir)) {
+				listed.add(dir);
+				rows.push({ kind: "dir", path: dir, name: parts[depth - 1], depth: depth - 1, open: open.has(dir), count: counts.get(dir) });
+			}
+			hidden = !open.has(dir);
+		}
+		if (!hidden) rows.push({ kind: "file", path, name: parts.at(-1), depth: parts.length - 1 });
+	}
+	return rows;
+}
+
+/** The query of a kept or open file-name filter (a `files`-scoped search), or "". */
+function fileNameQuery(view) {
+	return view?.search?.scope === "files" ? String(view.search.query ?? "").trim().toLowerCase() : "";
+}
+
+/**
+ * The files whose path answers a file-name filter, the closest first: every word of the query
+ * must be in the path — as it stands, as a word of the path mistyped (`giude`), or as letters
+ * of the file's name in that order (`gdmd` finds `guide.md`). A match in the file's own name
+ * ranks above one in its directories.
+ */
+export function matchFiles(files, query) {
+	const words = String(query).toLowerCase().split(/\s+/).filter(Boolean);
+	if (!words.length) return [...files];
+	const scored = [];
+	files.forEach((path, order) => {
+		const lower = path.toLowerCase();
+		const name = lower.slice(lower.lastIndexOf("/") + 1);
+		const terms = tokenize(lower);
+		let score = 0;
+		for (const word of words) {
+			const mistyped = (list) => list.some((term) => parts.some((part) => termMatch(part, term)));
+			const parts = tokenize(word);
+			const best = name.includes(word)
+				? 5
+				: lower.includes(word)
+					? 4
+					: mistyped(tokenize(name))
+						? 3
+						: mistyped(terms)
+							? 2
+							: inOrder(name, word)
+								? 1
+								: 0;
+			if (!best) return;
+			score += best;
+		}
+		scored.push({ path, score, order });
+	});
+	return scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.order - b.order).map((entry) => entry.path);
+}
+
+/** Whether the letters of `word` stand in `text` in that order, other letters between them or not. */
+function inOrder(text, word) {
+	let at = 0;
+	for (const letter of word) {
+		at = text.indexOf(letter, at);
+		if (at < 0) return false;
+		at += letter.length;
+	}
+	return true;
+}
+
+/** The rows one tab's cursor moves over: the Queue's and the Resolved tab's folders and tickets, the live shifts, the cooldowns, the log lines, the GitHub issues, the markdown files. */
 function tabRows(tab, dashboard, view) {
 	switch (tab) {
 		case "queue":
@@ -189,6 +288,8 @@ function tabRows(tab, dashboard, view) {
 			return dashboard?.log?.lines ?? [];
 		case "github":
 			return githubRows(dashboard);
+		case "files":
+			return fileRows(dashboard, view);
 		default:
 			return [];
 	}
@@ -196,8 +297,10 @@ function tabRows(tab, dashboard, view) {
 
 /** The view state with every optional field filled in and each tab's cursor clamped to its rows. */
 function normalize(state, dashboard) {
-	const cursor = { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, ...state.cursor };
+	const cursor = { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, files: 0, ...state.cursor };
 	for (const tab of TABS) {
+		// The files are read only while their tab is open: a frame without them keeps the cursor.
+		if (tab === "files" && dashboard?.files == null && !state.docSearch?.hits) continue;
 		const rows = tabRows(tab, dashboard, state);
 		cursor[tab] = rows.length ? Math.max(0, Math.min(cursor[tab] ?? 0, rows.length - 1)) : 0;
 	}
@@ -206,6 +309,8 @@ function normalize(state, dashboard) {
 		tab: TABS.includes(state.tab) ? state.tab : "queue",
 		cursor,
 		collapsed: [...(state.collapsed ?? [])],
+		openDirs: [...(state.openDirs ?? [])],
+		docSearch: state.docSearch ?? null,
 		details: state.details ?? null,
 		selectedWorker: state.selectedWorker ?? null,
 	};
@@ -213,13 +318,14 @@ function normalize(state, dashboard) {
 
 /**
  * The pure key reducer: (state, key, dashboard) → { state, effects }.
- * State: { tab, cursor: { queue, agents, cooldowns, log, resolved, github }, collapsed, details, selectedWorker,
- * run, features, featureFilter, notice, dryRun, search }. It is never mutated; `dashboard` (the latest
+ * State: { tab, cursor: { queue, agents, cooldowns, log, resolved, github, files }, collapsed, openDirs, docSearch,
+ * details, selectedWorker, run, features, featureFilter, notice, dryRun, search }. It is never mutated; `dashboard` (the latest
  * frame, shape `collectDashboardState`) bounds the cursors and decides whether `n` may start.
  * While the search prompt is open for typing (`search.editing`, GitHub #3) its keys go to the
  * query: printable keys — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits included — are text, not commands.
  * Effects are data for the executor: { type: "start-runner" | "stop-runner" | "dry-run", feature,
  * ticket, darkFactory } or { type: "toggle-pause", feature } (feature-pause, ticket 02) or
+ * { type: "annotate", path, line } or { type: "search-docs", query } (the Files tab) or
  * { type: "quit" }. A second `r` while a runner is live is refused with a notice
  * (spec story 28); `n` is refused the same way, and when the selected row is not a ready
  * frontier ticket — or belongs to a paused feature (`feature <f> is paused (p resumes it)`).
@@ -285,6 +391,7 @@ export function reduceKey(state, key, dashboard = {}) {
 		case "4":
 		case "5":
 		case "6":
+		case "7":
 			return { state: { ...normalize(state, dashboard), tab: TABS[Number(key) - 1] }, effects: [] };
 		case "tab": {
 			const current = TABS.includes(state.tab) ? state.tab : "queue";
@@ -311,9 +418,9 @@ export function reduceKey(state, key, dashboard = {}) {
 			return enterKey(state, dashboard);
 		}
 		case "esc": {
-			// esc leaves a kept search first, then closes the details.
+			// esc leaves a kept search first (and what a content search found), then closes the details.
 			const norm = normalize(state, dashboard);
-			if (norm.search) return { state: { ...norm, search: null }, effects: [] };
+			if (norm.search || norm.docSearch) return { state: normalize({ ...norm, search: null, docSearch: null }, dashboard), effects: [] };
 			if (!norm.details) return { state: norm, effects: [] };
 			return { state: { ...norm, details: null }, effects: [] };
 		}
@@ -432,9 +539,13 @@ function folderRows(tab, dashboard, view) {
 	return tab === "resolved" ? resolvedRows(dashboard, view) : queueRows(dashboard, view);
 }
 
-/** Collapse (or expand) the feature under the Queue or Resolved cursor; the other tabs have no folders. */
+/**
+ * Collapse (or expand) the feature under the Queue or Resolved cursor, or the directory under
+ * the Files cursor; the other tabs have no folders.
+ */
 function collapse(state, dashboard, fold) {
 	const norm = normalize(state, dashboard);
+	if (norm.tab === "files") return foldDir(norm, dashboard, fold);
 	if ((norm.tab !== "queue" && norm.tab !== "resolved") || detailsCoverList(norm)) return { state: norm, effects: [] };
 	const row = folderRows(norm.tab, dashboard, norm)[norm.cursor[norm.tab]];
 	if (!row) return { state: norm, effects: [] };
@@ -444,9 +555,44 @@ function collapse(state, dashboard, fold) {
 	return { state: normalize({ ...norm, collapsed: [...collapsed] }, dashboard), effects: [] };
 }
 
-/** Enter: open the selected ticket's details (Queue, Resolved), select a worker's log (Agents), or jump to the issue's feature (GitHub). */
+/**
+ * `←` / `→` on the Files tab: close or open the directory under the cursor. `←` on a file, or
+ * on a directory already closed, closes the directory it is in and puts the cursor on it.
+ * `fold: null` toggles (enter on a directory). A filtered list and a search's places have no
+ * directories.
+ */
+function foldDir(norm, dashboard, fold) {
+	const rows = fileRows(dashboard, norm);
+	const row = rows[norm.cursor.files];
+	if (!row || row.kind === "hit" || fileNameQuery(norm)) return { state: norm, effects: [] };
+	const open = new Set(norm.openDirs);
+	let target = row.kind === "dir" ? row.path : null;
+	if (fold === null) fold = row.kind === "dir" && row.open;
+	if (fold && !(row.kind === "dir" && row.open)) target = row.path.includes("/") ? row.path.slice(0, row.path.lastIndexOf("/")) : null;
+	if (!target) return { state: norm, effects: [] };
+	if (fold) open.delete(target);
+	else open.add(target);
+	const next = { ...norm, openDirs: [...open] };
+	const at = fileRows(dashboard, next).findIndex((r) => r.kind === "dir" && r.path === target);
+	return { state: normalize({ ...next, cursor: { ...next.cursor, files: at < 0 ? next.cursor.files : at } }, dashboard), effects: [] };
+}
+
+/**
+ * Enter on the Files tab (and `a`): a directory opens or closes; a file opens in the annotate
+ * page; a place a search found opens its file at that line. Emits { type: "annotate", path, line }.
+ */
+function openFileRow(norm, dashboard) {
+	const row = fileRows(dashboard, norm)[norm.cursor.files];
+	if (!row) return { state: { ...norm, notice: "annotate: no file under the cursor" }, effects: [] };
+	if (row.kind === "dir") return foldDir(norm, dashboard, null);
+	const line = row.kind === "hit" ? row.line : undefined;
+	return { state: { ...norm, notice: `opening ${row.path}${line ? `:${line}` : ""}…` }, effects: [{ type: "annotate", path: row.path, line }] };
+}
+
+/** Enter: open the selected ticket's details (Queue, Resolved), select a worker's log (Agents), jump to the issue's feature (GitHub), or open the file (Files). */
 function enterKey(state, dashboard) {
 	const norm = normalize(state, dashboard);
+	if (norm.tab === "files") return openFileRow(norm, dashboard);
 	if (norm.tab === "queue" || norm.tab === "resolved") {
 		// Details already open stay on their ticket: the row under the hidden cursor may be another.
 		if (norm.details) return { state: norm, effects: [] };
@@ -502,16 +648,21 @@ function searchFilter(view) {
 /**
  * `/` opens the search prompt (GitHub #3): inside open details with scope `ticket`; on
  * the Queue or Resolved tab with scope `global`, capturing the feature under the cursor
- * for the `feature` scope `tab` toggles to; anywhere else it does nothing. A query already
- * kept reopens with itself.
+ * for the `feature` scope `tab` toggles to; on the Files tab with scope `files` (a filter on
+ * the files' names, as it is typed), which `tab` toggles to `content` (the ranked search of
+ * the files' text, run on `enter`); anywhere else it does nothing. A query already kept
+ * reopens with itself.
  */
 function openSearch(state, dashboard) {
 	const norm = normalize(state, dashboard);
-	const scope = norm.details
-		? "ticket"
-		: norm.tab === "queue" || norm.tab === "resolved"
-				? norm.search && (norm.search.scope === "global" || norm.search.scope === "feature") ? norm.search.scope : "global"
-				: null;
+	const kept = norm.search?.scope;
+	const scope = norm.tab === "files"
+		? kept === "content" ? "content" : "files"
+		: norm.details
+			? "ticket"
+			: norm.tab === "queue" || norm.tab === "resolved"
+					? kept === "global" || kept === "feature" ? kept : "global"
+					: null;
 	if (!scope) return { state, effects: [] };
 	return {
 		state: {
@@ -549,31 +700,48 @@ export function keptTicketSearch(state) {
  * The search prompt's keys while it is open for typing (`search.editing`, GitHub #3):
  * printable keys append to the query — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits are text,
  * not commands — `backspace` deletes the last character, `tab` toggles the scope between
- * `global` and `feature` (the feature captured when the prompt opened), `enter` stops
- * editing and keeps the filter, `esc` clears the query and closes the prompt. Anything
+ * `global` and `feature` (the feature captured when the prompt opened; on the Files tab between
+ * `files` and `content`), `enter` stops editing and keeps the filter — in the `content` scope it
+ * runs the search: { type: "search-docs", query } — `esc` clears the query and closes the prompt. Anything
  * else — arrows, Ctrl-C — falls through to the usual keys. null when the prompt is closed
  * or the key is not the prompt's.
  */
 function editSearchKey(state, key, dashboard) {
 	const search = state.search;
 	if (!search?.editing) return null;
+	// A file-name filter lists other files with every letter: the cursor goes back to the first.
+	const retyped = (query) => ({
+		...state,
+		search: { ...search, query },
+		cursor: search.scope === "files" ? { ...state.cursor, files: 0 } : state.cursor,
+	});
 	if ([...key].length === 1) {
 		const code = key.codePointAt(0);
 		if (code >= 0x20 && code !== 0x7f) {
-			return { state: normalize({ ...state, search: { ...search, query: (search.query ?? "") + key } }, dashboard), effects: [] };
+			return { state: normalize(retyped((search.query ?? "") + key), dashboard), effects: [] };
 		}
 	}
 	switch (key) {
 		case "backspace":
-			return { state: normalize({ ...state, search: { ...search, query: (search.query ?? "").slice(0, -1) } }, dashboard), effects: [] };
+			return { state: normalize(retyped((search.query ?? "").slice(0, -1)), dashboard), effects: [] };
 		case "tab": {
 			if (search.scope === "ticket") return null; // the details search has one scope
-			return { state: normalize({ ...state, search: { ...search, scope: search.scope === "feature" ? "global" : "feature" } }, dashboard), effects: [] };
+			const other = { feature: "global", global: "feature", files: "content", content: "files" }[search.scope];
+			// Back on the names, the places a content search found give way to the files.
+			return { state: normalize({ ...state, search: { ...search, scope: other }, docSearch: other === "files" ? null : state.docSearch }, dashboard), effects: [] };
 		}
-		case "enter":
-			return { state: normalize({ ...state, search: { ...search, editing: false } }, dashboard), effects: [] };
+		case "enter": {
+			const kept = { ...state, search: { ...search, editing: false } };
+			const query = String(search.query ?? "").trim();
+			if (search.scope !== "content" || !query) return { state: normalize(kept, dashboard), effects: [] };
+			// The content search reads files (and may ask an embedding model): an effect, run on enter.
+			return {
+				state: normalize({ ...kept, docSearch: { query, pending: true }, notice: null }, dashboard),
+				effects: [{ type: "search-docs", query }],
+			};
+		}
 		case "esc":
-			return { state: normalize({ ...state, search: null }, dashboard), effects: [] };
+			return { state: normalize({ ...state, search: null, docSearch: null }, dashboard), effects: [] };
 		default:
 			return null;
 	}
@@ -596,14 +764,20 @@ function pauseKey(state, dashboard) {
 
 /**
  * `a`: open the document under the Queue or Resolved cursor in the annotate page (`shiftwork
- * annotate`): a ticket row's ticket file, a feature row's `spec.md`. Emits
- * { type: "annotate", path }; the executor starts the page's server once per TUI and opens the
- * browser on the file. The other tabs have no document under the cursor.
+ * annotate`): a ticket row's ticket file, a feature row's `spec.md`; on the Files tab, the file
+ * under the cursor (a search's place: at its line). Emits { type: "annotate", path, line }; the
+ * executor starts the page's server once per TUI and opens the browser on the file. The other
+ * tabs have no document under the cursor.
  */
 function annotateKey(state, dashboard) {
 	const norm = normalize(state, dashboard);
+	if (norm.tab === "files") {
+		const row = fileRows(dashboard, norm)[norm.cursor.files];
+		if (row?.kind === "dir") return { state: { ...norm, notice: `annotate: ${row.path}/ is a directory (enter opens it)` }, effects: [] };
+		return openFileRow(norm, dashboard);
+	}
 	if (norm.tab !== "queue" && norm.tab !== "resolved") {
-		return { state: { ...norm, notice: "annotate: pick a ticket or a feature on the Queue or Resolved tab" }, effects: [] };
+		return { state: { ...norm, notice: "annotate: pick a ticket or a feature on the Queue or Resolved tab, or a file on the Files tab" }, effects: [] };
 	}
 	const row = actedRow(norm, dashboard);
 	if (!row?.feature) return { state: { ...norm, notice: "annotate: nothing under the cursor" }, effects: [] };
@@ -760,22 +934,34 @@ function decodeCsiU(params) {
 /**
  * Key handling for the interactive TUI: the latest dashboard state goes in through
  * `setDashboard`, keys through `handleKey` (decoded names go straight through), and `view`
- * (the tabbed view state: tab, cursors, collapsed features, details, selectedWorker,
- * featureFilter, notice, dryRun, search) is merged over the dashboard state for rendering.
+ * (the tabbed view state: tab, cursors, collapsed features, the Files tab's open directories
+ * and its content search's answer, details, selectedWorker, featureFilter, notice, dryRun,
+ * search) is merged over the dashboard state for rendering.
  * `onChange` fires after every change.
  * Effects are injectable so tests can drive them with a stub runner.
  */
-export function createTuiControls({ root, start, stop, plan, togglePause, annotate, onChange, onQuit } = {}) {
+export function createTuiControls({ root, start, stop, plan, togglePause, annotate, searchDocs, onChange, onQuit } = {}) {
 	// The annotate page's server, started by the first `a` and closed on quit.
 	let annotateServer = null;
+	// The ranked search of the markdown files, made by the first content search or the first
+	// `a`: the Files tab and the page ask the same one.
+	let docSearch = null;
+	const openDocSearch = async () => {
+		if (!docSearch) {
+			const [{ createDocSearch }, { loadEmbeddingsConfig }] = await Promise.all([import("./annotate-search.js"), import("./embeddings.js")]);
+			docSearch ??= createDocSearch(root, { embeddings: await loadEmbeddingsConfig(root) });
+		}
+		return docSearch;
+	};
 	const effects = {
 		annotate:
 			annotate ??
 			(async (root_, effect) => {
-				const opened = await openAnnotatePage(root_, effect.path, annotateServer);
+				const opened = await openAnnotatePage(root_, effect.path, annotateServer, { line: effect.line, search: annotateServer ? undefined : await openDocSearch() });
 				annotateServer = opened.server;
 				return opened;
 			}),
+		"search-docs": searchDocs ?? (async (_root, effect) => (await openDocSearch()).search(effect.query, { limit: 30 })),
 		"start-runner": start ??
 			((root_, effect) => startDetachedRunner(root_, { feature: effect.feature, ticket: effect.ticket, darkFactory: effect.darkFactory })),
 		"stop-runner": stop ?? writeStopFile,
@@ -785,8 +971,10 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 	let dashboard = { run: null, tickets: [] };
 	let view = {
 		tab: "queue",
-		cursor: { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0 },
+		cursor: { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, files: 0 },
 		collapsed: [],
+		openDirs: [],
+		docSearch: null,
 		details: null,
 		selectedWorker: null,
 		featureFilter: null,
@@ -836,13 +1024,30 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 					setView({ ...view, notice: `annotate: ${res.path} · ${res.url}` });
 					break;
 				}
+				case "search-docs": {
+					const found = await effects["search-docs"](root, effect);
+					// A newer search, or esc, has replaced this one meanwhile: its answer is dropped.
+					if (view.docSearch?.query !== effect.query) break;
+					setView({
+						...view,
+						docSearch: { query: effect.query, hits: found.hits, corrected: found.corrected ?? null, semantic: found.semantic ?? null },
+						cursor: { ...view.cursor, files: 0 },
+					});
+					break;
+				}
 				case "quit":
 					await annotateServer?.close().catch(() => {});
+					await docSearch?.close().catch(() => {});
 					quit();
 					break;
 			}
 		} catch (error) {
-			setView({ ...view, dryRun: effect.type === "dry-run" ? null : view.dryRun, notice: `${effect.type} failed: ${error.message}` });
+			setView({
+				...view,
+				dryRun: effect.type === "dry-run" ? null : view.dryRun,
+				docSearch: effect.type === "search-docs" ? null : view.docSearch,
+				notice: `${effect.type} failed: ${error.message}`,
+			});
 		}
 	}
 
@@ -852,6 +1057,8 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 			tab: state.tab ?? view.tab,
 			cursor: state.cursor ?? view.cursor,
 			collapsed: state.collapsed ?? view.collapsed,
+			openDirs: state.openDirs ?? view.openDirs,
+			docSearch: state.docSearch ?? null,
 			details: state.details ?? null,
 			selectedWorker: state.selectedWorker ?? null,
 			featureFilter: state.featureFilter ?? null,
@@ -892,8 +1099,10 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 
 /**
  * Open `path` (absolute, or from the root) in the annotate page: start the page's server unless
- * `server` is already running, then the browser on the file. Throws when the file is missing
- * or is not markdown, before anything opens. `deps` replaces the server and the browser in tests.
+ * `server` is already running, then the browser on the file — at `deps.line` of it, when given.
+ * Throws when the file is missing or is not markdown, before anything opens. `deps.search` is
+ * the ranked search a new server answers with; `deps.start` and `deps.open` replace the server
+ * and the browser in tests.
  *
  * @returns {Promise<{ path: string, url: string, server: object }>}
  */
@@ -902,8 +1111,8 @@ export async function openAnnotatePage(root, path, server = null, deps = {}) {
 	const { openBrowser, startAnnotateServer } = await import("./annotate-server.js");
 	const from = relative(root, resolve(root, path)).split(sep).join("/");
 	await resolveDoc(root, from);
-	const live = server ?? (await (deps.start ?? startAnnotateServer)({ root }));
-	const url = live.docUrl(from);
+	const live = server ?? (await (deps.start ?? startAnnotateServer)({ root, search: deps.search }));
+	const url = live.docUrl(from, { line: deps.line });
 	(deps.open ?? openBrowser)(url);
 	return { path: from, url, server: live };
 }

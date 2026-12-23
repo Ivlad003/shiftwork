@@ -7,11 +7,12 @@ CLI for [Shiftwork](https://github.com/Ivlad003/shiftwork) · [npm](https://www.
 ```bash
 npx shiftwork init --model anthropic/<model-id>   # .shiftwork/shiftwork.json, worker prompt, pi compaction settings
 npx shiftwork status                              # tickets and the ready frontier
-npx shiftwork tui                                 # live dashboard: queue, agents, cooldowns, logs — tabs 1–6, n run this, p pause, / search, r run, s stop, q quit
+npx shiftwork tui                                 # live dashboard: queue, agents, cooldowns, logs — tabs 1–7 (7: the markdown files), n run this, p pause, / search, r run, s stop, q quit
 npx shiftwork run --dry-run                       # which model/tier/thinking each ticket would get, and whether it gets a review (before or after it lands)
 npx shiftwork run --once                          # work one ticket
 npx shiftwork run                                 # work the frontier until nothing is left
 npx shiftwork annotate .scratch/signup/spec.md    # read a spec, a ticket or a doc in the browser and mark it up for an agent (a in the TUI)
+npx shiftwork annotate --search "budget ran out"  # the places in the markdown files that answer it: typos forgiven, by meaning too with an embedding model
 ```
 
 Local models through [Ollama](https://ollama.com): `npx shiftwork init --ollama` discovers them (`OLLAMA_HOST`, default `http://localhost:11434`), adds an `ollama` provider to `~/.pi/agent/models.json` and a `local` tier to `.shiftwork/shiftwork.json`. Route ticket types to it with `routing.<type>.tier: "local"`. Local models are never paid, and a stopped Ollama server makes the backend unavailable instead of cooling.

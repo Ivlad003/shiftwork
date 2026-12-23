@@ -4,7 +4,9 @@ import { createServer } from "node:http";
 import { basename } from "node:path";
 
 import { collectAnnotations, DocError, listMarkdown, readDoc, saveAnnotations, searchMarkdown } from "./annotate-docs.js";
+import { createDocSearch } from "./annotate-search.js";
 import { formatForAgent } from "./annotations.js";
+import { loadEmbeddingsConfig } from "./embeddings.js";
 
 const PAGE = new URL("./annotate-page/", import.meta.url);
 /** The page's own files, by the path they are served at. */
@@ -28,13 +30,16 @@ const MAX_BODY = 4 * 1024 * 1024;
  * It listens on 127.0.0.1 and answers only requests addressed to that address (a page on
  * another site cannot reach it by a rebound name), and writes only for same-origin JSON
  * requests. `onDone` runs when the reader presses Done (without it the page has no Done button);
- * `onSave(path)` runs after each save.
+ * `onSave(path)` runs after each save. `search` is the ranked search to answer with
+ * (annotate-search.js), when the caller keeps one; else the server makes its own, with the
+ * embedding model the config names (`embeddings`: null for none), and closes it with itself.
  *
- * @param {{ root: string, port?: number, onDone?: () => void, onSave?: (path: string) => void }} options
- * @returns {Promise<{ url: string, port: number, docUrl: (path?: string) => string, close: () => Promise<void> }>}
+ * @param {{ root: string, port?: number, onDone?: () => void, onSave?: (path: string) => void, search?: ReturnType<typeof createDocSearch>, embeddings?: object | null }} options
+ * @returns {Promise<{ url: string, port: number, docUrl: (path?: string, at?: { line?: number }) => string, close: () => Promise<void> }>}
  */
-export async function startAnnotateServer({ root, port = 0, onDone, onSave } = {}) {
+export async function startAnnotateServer({ root, port = 0, onDone, onSave, search, embeddings } = {}) {
 	let origins = new Set();
+	const docs = search ?? createDocSearch(root, { embeddings: embeddings === undefined ? await loadEmbeddingsConfig(root) : embeddings });
 	const server = createServer((request, response) => {
 		handle(request, response).catch((error) => {
 			const status = error instanceof DocError ? error.status : 500;
@@ -71,8 +76,11 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave } = {
 				onSave?.(path);
 				return send(response, 200, doc);
 			}
-			case "GET /api/search":
-				return send(response, 200, await searchMarkdown(root, url.searchParams.get("q") ?? ""));
+			case "GET /api/search": {
+				// The text as typed, wherever it stands; then the places that answer it best.
+				const query = url.searchParams.get("q") ?? "";
+				return send(response, 200, { ...(await searchMarkdown(root, query)), ...(await docs.search(query, { limit: 12 })) });
+			}
 			case "GET /api/export":
 				return send(response, 200, { text: formatForAgent(await collectAnnotations(root, path)) });
 			case "POST /api/done":
@@ -94,13 +102,16 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave } = {
 	return {
 		url,
 		port: bound,
-		/** The page's address, opened on `path` (from the root) when given. */
-		docUrl: (path) => (path ? `${url}/#/${path.split("/").map(encodeURIComponent).join("/")}` : `${url}/`),
-		close: () =>
-			new Promise((resolve) => {
+		/** The page's address, opened on `path` (from the root) when given, at `line` of it. */
+		docUrl: (path, { line } = {}) =>
+			path ? `${url}/#/${path.split("/").map(encodeURIComponent).join("/")}${Number.isInteger(line) && line > 0 ? `?L=${line}` : ""}` : `${url}/`,
+		close: async () => {
+			if (!search) await docs.close();
+			await new Promise((resolve) => {
 				server.close(() => resolve());
 				server.closeAllConnections();
-			}),
+			});
+		},
 	};
 }
 

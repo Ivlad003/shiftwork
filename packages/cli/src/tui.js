@@ -10,10 +10,10 @@ import { createTuiControls, decodeKeys, mouseAction } from "./tui-controls.js";
 const HELP = `shiftwork tui — live dashboard
 
 Usage:
-  shiftwork tui [--dir <path>]  Full-screen tabs: Queue, Agents, Cooldowns, Log, Resolved, GitHub; refreshes every second
+  shiftwork tui [--dir <path>]  Full-screen tabs: Queue, Agents, Cooldowns, Log, Resolved, GitHub, Files; refreshes every second
   shiftwork tui --once          Print one frame and exit
 
-Keys: 1–6 and tab switch tabs · ↑↓/j k move · ←→ fold · enter opens details
+Keys: 1–7 and tab switch tabs · ↑↓/j k move · ←→ fold · enter opens details
 (an agent's log, or an issue's feature in the Queue, or on the Resolved tab
 if the feature is done) · n runs the selected ticket (refused with
 feature <f> is paused (p resumes it) while its feature is paused) · p pauses
@@ -23,6 +23,12 @@ within a second, shows the frontier without the paused feature's tickets)
 · a opens the document under the cursor in the browser to read and annotate it
 (shiftwork annotate): a ticket row's ticket, a feature row's spec; the notice
 shows the page's address, and the page stops with the TUI
+· the Files tab (7) lists the repo's markdown files as a tree: ←→ or enter fold a
+directory, enter (or a) opens the file in that page; / there filters the files by
+name as you type, and tab in the prompt turns it into a search of their content,
+run on enter — the places that answer the query, the best first, a mistyped word
+forgiven (and by meaning too when an embedding model is set, see shiftwork
+annotate --help); enter on a place opens its file at that line
 · r starts a detached runner (a second r while one is live is refused) · s writes
 STOP so the runner hands off and stops · d shows a dry-run · f cycles the feature
 filter · g toggles dark-factory (starts run --dark-factory detached when no
@@ -182,6 +188,8 @@ export async function interactive(root, kit, options = {}) {
 		layout = dashboardLayout({ ...last, ...controls.view }, { ...terminalSize(terminal), color });
 		text.setText(layout.lines.join("\n"));
 		ui.requestRender();
+		// The Files tab was just opened: its files are read at once, not at the next second's frame.
+		if (controls.view.tab === "files" && last.files == null) refresh().catch(() => {});
 	};
 	// The layout root: the Text wrapped so it can take mouse events — each one is
 	// mapped through the last layout to a reducer action and fed to the controls.
@@ -309,7 +317,7 @@ function singleFlight(run) {
 async function fallback(root, error) {
 	const reason = error?.message ? ` (${error.message})` : "";
 	process.stdout.write(
-		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–6 tabs · n run this · p pause · a annotate · r run · s stop · d dry-run · f filter · g dark-factory · q quit)\n`,
+		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–7 tabs · n run this · p pause · a annotate · r run · s stop · d dry-run · f filter · g dark-factory · q quit)\n`,
 	);
 	let last = null;
 	const paint = () => {

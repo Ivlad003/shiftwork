@@ -536,7 +536,7 @@ test("reducer: enter on a GitHub row whose feature is fully resolved opens the R
 	assert.equal(state.cursor.resolved, 0); // the shipped folder row
 });
 
-test("reducer: 1–6 switch tabs, tab cycles through all six and back", () => {
+test("reducer: 1–7 switch tabs, tab cycles through all seven and back", () => {
 	const d = frame();
 	assert.equal(press(idle, "1", d).tab, "queue");
 	assert.equal(press(idle, "2", d).tab, "agents");
@@ -544,8 +544,9 @@ test("reducer: 1–6 switch tabs, tab cycles through all six and back", () => {
 	assert.equal(press(idle, "4", d).tab, "log");
 	assert.equal(press(idle, "5", d).tab, "resolved");
 	assert.equal(press(idle, "6", d).tab, "github");
+	assert.equal(press(idle, "7", d).tab, "files");
 	let state = idle;
-	for (const tab of ["agents", "cooldowns", "log", "resolved", "github", "queue"]) {
+	for (const tab of ["agents", "cooldowns", "log", "resolved", "github", "files", "queue"]) {
 		state = press(state, "tab", d);
 		assert.equal(state.tab, tab);
 	}
@@ -569,7 +570,7 @@ test("reducer: up/down (k/j) move the cursor, clamped at both ends, each tab its
 	assert.equal(state.cursor.log, 1);
 	assert.equal(state.cursor.queue, 0); // the queue cursor is kept
 	// Empty rows: the cursor stays at 0.
-	assert.deepEqual(press(idle, "down", {}).cursor, { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0 });
+	assert.deepEqual(press(idle, "down", {}).cursor, { queue: 0, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, files: 0 });
 });
 
 test("reducer: left collapses the feature under the cursor, right expands it; queueRows hides the tickets", () => {
@@ -806,7 +807,7 @@ test("reducer: n's start effect is wired through the controls like r's", async (
 	await controls.handleKey("n");
 	assert.deepEqual(started, [{ type: "start-runner", feature: null, ticket: "demo/07" }]);
 	assert.equal(controls.view.tab, "queue"); // the tabbed view state survives the round-trip
-	assert.deepEqual(controls.view.cursor, { queue: 1, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0 });
+	assert.deepEqual(controls.view.cursor, { queue: 1, agents: 0, cooldowns: 0, log: 0, resolved: 0, github: 0, files: 0 });
 });
 
 // --- The mouse: clicks and the wheel (GitHub #5) ---

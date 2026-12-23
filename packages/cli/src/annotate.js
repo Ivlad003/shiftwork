@@ -3,8 +3,10 @@ import { dirname, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { collectAnnotations, listMarkdown, readAnnotations } from "./annotate-docs.js";
+import { createDocSearch, formatHits } from "./annotate-search.js";
 import { openBrowser, startAnnotateServer } from "./annotate-server.js";
 import { ANNOTATION_TYPES, formatForAgent } from "./annotations.js";
+import { loadEmbeddingsConfig } from "./embeddings.js";
 
 const HELP = `shiftwork annotate — read a markdown file in the browser and mark it up for an agent
 
@@ -16,6 +18,11 @@ Usage:
                                 pressed in the page, or Ctrl-C here, then prints the annotations
   shiftwork annotate --list [<file.md> | <dir>] [--dir <path>]
                                 Print the annotations already in the files and exit
+  shiftwork annotate --search "<query>" [<file.md> | <dir>] [--limit <n>] [--json] [--dir <path>]
+                                Print the places in the markdown files that answer the query, the
+                                best first, and exit. A mistyped word and another form of a word
+                                still match; with an embedding model set, so does the same meaning
+                                in other words
 
 Annotation types: ${ANNOTATION_TYPES.join(", ")}. They are saved in the document itself, in a block
 at its end between <!-- shiftwork:annotations --> markers (in a ticket, under ## Comments), each
@@ -24,7 +31,14 @@ with its lines and the quoted text; an agent acts on an annotation and deletes i
 Options:
   --no-open     Do not open a browser; the address is printed either way
   --port <n>    Listen on this port (default: a free one)
+  --limit <n>   With --search: how many places to print (default 10)
+  --json        With --search: print the result as JSON
   --dir <path>  Repo root (default: current directory)
+
+Search by meaning needs an embedding model: "embeddings": { "url": "http://localhost:11434/v1",
+"model": "bge-m3" } in .shiftwork/shiftwork.json (any server with OpenAI's /embeddings; "keyEnv"
+names the variable holding its key), or SHIFTWORK_EMBEDDINGS_URL and SHIFTWORK_EMBEDDINGS_MODEL.
+The text of the markdown files is then sent to that server. Without it the search is by words.
 
 The page: c comment · q question · d delete · v verify · u unclear · r replace · f find the
 selection in this file and the others · / search · esc close.`;
@@ -59,7 +73,9 @@ export async function resolveTarget({ dir, target, cwd = process.cwd() }) {
 
 /**
  * The `shiftwork annotate` command. `options` (tests): `open` replaces the browser opener,
- * `out` / `err` the two streams' writers, `onReady(server)` runs once the server listens.
+ * `out` / `err` the two streams' writers, `onReady(server)` runs once the server listens,
+ * `embeddings` replaces the config's embedding model (null: none), `fetch` the call to it and
+ * `env` the environment (where the vectors are kept).
  */
 export async function annotate(argv, options = {}) {
 	const { positionals, values } = parseArgs({
@@ -67,6 +83,9 @@ export async function annotate(argv, options = {}) {
 		allowPositionals: true,
 		options: {
 			list: { type: "boolean" },
+			search: { type: "string" },
+			limit: { type: "string" },
+			json: { type: "boolean" },
 			"no-open": { type: "boolean" },
 			port: { type: "string" },
 			dir: { type: "string" },
@@ -79,7 +98,7 @@ export async function annotate(argv, options = {}) {
 		out(HELP);
 		return 0;
 	}
-	if (positionals.length > 1) throw new Error("usage: shiftwork annotate [<file.md> | <dir>] [--list] [--no-open] [--port <n>] [--dir <path>]");
+	if (positionals.length > 1) throw new Error('usage: shiftwork annotate [<file.md> | <dir>] [--list | --search "<query>"] [--no-open] [--port <n>] [--dir <path>]');
 	const port = values.port === undefined ? 0 : Number(values.port);
 	if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`--port must be a port number, got "${values.port}"`);
 	const { root, start, under } = await resolveTarget({ dir: values.dir, target: positionals[0] });
@@ -88,13 +107,32 @@ export async function annotate(argv, options = {}) {
 		out(formatForAgent(await collectAnnotations(root, under)) || "No annotations.");
 		return 0;
 	}
+	const embeddings = options.embeddings === undefined ? await loadEmbeddingsConfig(root, options.env) : options.embeddings;
+
+	if (values.search !== undefined) {
+		const limit = values.limit === undefined ? 10 : Number(values.limit);
+		if (!Number.isInteger(limit) || limit < 1) throw new Error(`--limit must be a positive integer, got "${values.limit}"`);
+		if (!values.search.trim()) throw new Error("--search needs a query");
+		const docs = createDocSearch(root, { embeddings, fetch: options.fetch, env: options.env });
+		try {
+			let found = await docs.search(values.search, { limit, under });
+			if (found.semantic.state === "indexing") {
+				err(`shiftwork annotate: embedding the documents with ${found.semantic.model} (${found.semantic.done} of ${found.semantic.total} chunks so far; kept for the next search)…`);
+				found = await docs.search(values.search, { limit, under, wait: true });
+			}
+			out(values.json ? JSON.stringify(found, null, 2) : formatHits(found, values.search));
+		} finally {
+			await docs.close();
+		}
+		return 0;
+	}
 
 	const touched = new Set(start ? [start] : []);
 	let finish;
 	const done = new Promise((resolveDone) => {
 		finish = resolveDone;
 	});
-	const server = await startAnnotateServer({ root, port, onDone: finish, onSave: (path) => touched.add(path) });
+	const server = await startAnnotateServer({ root, port, onDone: finish, onSave: (path) => touched.add(path), embeddings });
 	const url = server.docUrl(start);
 	err(`shiftwork annotate: ${url}`);
 	err("Select text in the page to annotate it. Press Done there, or Ctrl-C here, to finish.");
