@@ -20,6 +20,9 @@ feature <f> is paused (p resumes it) while its feature is paused) · p pauses
 or resumes the feature under the cursor — its folder row or one of its
 ticket rows (the notice says ⏸ <f> paused / ▶ <f> resumed; the next frame,
 within a second, shows the frontier without the paused feature's tickets)
+· a opens the document under the cursor in the browser to read and annotate it
+(shiftwork annotate): a ticket row's ticket, a feature row's spec; the notice
+shows the page's address, and the page stops with the TUI
 · r starts a detached runner (a second r while one is live is refused) · s writes
 STOP so the runner hands off and stops · d shows a dry-run · f cycles the feature
 filter · g toggles dark-factory (starts run --dark-factory detached when no
@@ -306,7 +309,7 @@ function singleFlight(run) {
 async function fallback(root, error) {
 	const reason = error?.message ? ` (${error.message})` : "";
 	process.stdout.write(
-		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–6 tabs · n run this · p pause · r run · s stop · d dry-run · f filter · g dark-factory · q quit)\n`,
+		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–6 tabs · n run this · p pause · a annotate · r run · s stop · d dry-run · f filter · g dark-factory · q quit)\n`,
 	);
 	let last = null;
 	const paint = () => {

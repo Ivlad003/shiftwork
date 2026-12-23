@@ -350,7 +350,7 @@ test("dashboard: a paused feature's row shows ⏸ and its tickets read ⏸ pause
 
 	// The Queue tab's footer key hints include p pause.
 	const sized = renderDashboard({ ...state, tab: "queue", cursor: { queue: 0 } }, { width: 120, height: 24 }).join("\n");
-	assert.match(sized, /↑↓ move · ←→ fold · enter open · n run this · p pause · esc back/);
+	assert.match(sized, /↑↓ move · ←→ fold · enter open · n run this · p pause · a annotate · esc back/);
 });
 
 test("renderDashboard: at a narrow width the status column stays whole, the title is what gets clipped", () => {

@@ -164,6 +164,14 @@ _Avoid_: config, profile, preset
 The ordered list of models, from different providers, that a tier falls back through.
 _Avoid_: fallback list, pool
 
+**Annotation**:
+A reader's typed mark on a markdown document for an agent to act on: a comment, a question, a delete, a verify, an unclear or a replace, with the lines and the quoted text it is about, or a note on the whole document. Made in the page `shiftwork annotate` opens.
+_Avoid_: review (that is the review shift), review comment, feedback, markup, highlight
+
+**Annotations block**:
+The part of a document that holds its annotations: one block at its end between `<!-- shiftwork:annotations -->` markers, under `## Comments` in a ticket. An agent acts on an item and deletes it; an empty block is deleted.
+_Avoid_: review file, sidecar, comments (those are a ticket's `## Comments`)
+
 **Skill group**:
 A named set of skills that is granted together.
 _Avoid_: bundle, pack

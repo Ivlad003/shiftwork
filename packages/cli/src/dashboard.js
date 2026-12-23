@@ -60,11 +60,11 @@ const TONE_OFF = { "▶": FG_OFF, "●": BOLD_OFF, "⧗": DIM_OFF, "?": FG_OFF, 
 
 /** The keys of each tab, the footer's first line. */
 const TAB_KEYS = {
-	queue: "↑↓ move · ←→ fold · enter open · n run this · p pause · esc back",
+	queue: "↑↓ move · ←→ fold · enter open · n run this · p pause · a annotate · esc back",
 	agents: "↑↓ move · enter log",
 	cooldowns: "↑↓ move",
 	log: "↑↓ move",
-	resolved: "↑↓ move · ←→ fold · enter open · esc back",
+	resolved: "↑↓ move · ←→ fold · enter open · a annotate · esc back",
 	github: "↑↓ move · enter open in queue",
 };
 

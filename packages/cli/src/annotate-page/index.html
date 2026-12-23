@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shiftwork annotate</title>
+<link rel="stylesheet" href="/assets/page.css">
+</head>
+<body>
+<div id="app">
+	<aside id="left">
+		<div class="tabs" role="tablist">
+			<button type="button" role="tab" data-pane="files" aria-selected="true">Files</button>
+			<button type="button" role="tab" data-pane="contents" aria-selected="false">Contents</button>
+		</div>
+		<section id="files" class="pane">
+			<input id="file-filter" type="search" placeholder="Filter files" aria-label="Filter files" autocomplete="off">
+			<label class="check"><input id="only-annotated" type="checkbox"> With annotations only</label>
+			<nav id="file-list" aria-label="Markdown files"></nav>
+		</section>
+		<nav id="contents" class="pane" aria-label="Contents" hidden></nav>
+	</aside>
+
+	<main id="center">
+		<header id="bar">
+			<span id="doc-path"></span>
+			<span id="status" role="status" aria-live="polite"></span>
+			<button type="button" id="copy" title="Copy every file's annotations as text for an agent">Copy annotations</button>
+			<button type="button" id="done" class="primary" title="Finish: the command prints the annotations and exits">Done</button>
+		</header>
+		<div id="banner" role="alert" hidden></div>
+		<div id="scroll">
+			<article id="doc" class="markdown"></article>
+		</div>
+	</main>
+
+	<aside id="right">
+		<div class="tabs" role="tablist">
+			<button type="button" role="tab" data-pane="marks" aria-selected="true">Annotations <span id="mark-count" class="badge" hidden></span></button>
+			<button type="button" role="tab" data-pane="search" aria-selected="false">Search</button>
+		</div>
+		<section id="marks" class="pane">
+			<p id="marks-empty" class="hint">Select text in the document, then pick a mark: <kbd>c</kbd> comment, <kbd>q</kbd> question, <kbd>d</kbd> delete, <kbd>v</kbd> verify, <kbd>u</kbd> unclear, <kbd>r</kbd> replace. <kbd>f</kbd> finds the selection in this file and the others.</p>
+			<div id="mark-list"></div>
+			<button type="button" id="add-note">Note on the whole document</button>
+			<div id="doc-note"></div>
+		</section>
+		<section id="search" class="pane" hidden>
+			<input id="query" type="search" placeholder="Find in this file and the others" aria-label="Search" autocomplete="off">
+			<div id="find-nav" hidden>
+				<button type="button" id="find-prev" title="Previous match in the page">‹</button>
+				<span id="find-count"></span>
+				<button type="button" id="find-next" title="Next match in the page (Enter)">›</button>
+			</div>
+			<div id="results"></div>
+		</section>
+	</aside>
+</div>
+
+<div id="popover" role="dialog" aria-label="Annotate the selection" hidden>
+	<div id="pop-types"></div>
+	<div id="pop-note"></div>
+</div>
+
+<div id="finished" hidden>
+	<div class="sheet">
+		<h2>Done</h2>
+		<p>The annotations are saved in the documents, and the command has printed them. You can close this tab.</p>
+		<button type="button" id="finished-back">Back to the page</button>
+	</div>
+</div>
+
+<script type="module" src="/assets/page.js"></script>
+</body>
+</html>

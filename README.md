@@ -15,6 +15,7 @@
 - **Budgets with handoff.** Limits on tokens, cost, turns, time, context and stalls. Past a limit, or on a provider rate or usage limit, the shift is handed to the next model, with a cooldown shared by every worker. Limits can be lifted per run, tier, model or backend.
 - **Backends:** [pi](https://pi.dev) (any pi provider, OpenRouter, xAI and local [Ollama](https://ollama.com) models included), Claude Code, Codex, OpenCode, Grok Build and Cursor.
 - **Live dashboard.** `shiftwork tui`: the queue with readable statuses, live agents, budgets, cooldowns and logs; run, stop, pause a feature, search, mouse.
+- **Annotations.** `shiftwork annotate <file.md>` renders a spec, a ticket or a doc in your browser: select text and leave a comment, a question, or a one-key delete, verify or unclear; find the selection in every other markdown file. The marks are saved in the document, where the next agent reads and acts on them.
 - **Dark-factory mode.** `shiftwork run --dark-factory` takes work from your repo's GitHub issues (collaborators only, by label), plans and builds it, and reports back on the issue with links to the commits.
 
 ![shiftwork run --dry-run and feature pause/resume](docs/media/cli.gif)

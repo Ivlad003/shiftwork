@@ -47,6 +47,8 @@ A field's value sits on the field's own line (an empty `**Verify:**` is no gate,
 
 Besides the triage roles, the runner writes two statuses: `claimed` (the runner holds the ticket) and `resolved` (the verify gate passed). It appends shift reports and handoff notes under `## Comments`. The `### Shift`, `### Advice` and `### Focus` headings there are the runner's: shift reports, the advisor's notes for the next shift (`### Advice — <backend> <model> (<thinking>) after shift N (<trigger>)`, or without a model when no call was made), and the focus call's record before a claim's first shift (`### Focus — <backend> <model> (<thinking>) before shift N`, or `### Focus — before shift N` when no call was made; the approach itself is in the focus file). Nobody else writes one.
 
+A ticket's `## Comments` may also hold an **annotations block**: `### Annotations` between `<!-- shiftwork:annotations -->` and `<!-- /shiftwork:annotations -->` markers, written by `shiftwork annotate` when a reader marks the ticket up in the browser. Each item names its type (`comment`, `question`, `delete`, `verify`, `unclear`, `replace`), the lines and the quoted text, with the reader's note under it. Act on an item as the block says, then delete it; delete the block when it is empty. A spec or any other document carries the same block as `## Annotations` at its end. See `docs/guide.md`, "Reading and annotating a document".
+
 **Write every ticket with a `**Verify:**` line.** A ticket without one can't be resolved automatically.
 
 ## OpenSpec tracker

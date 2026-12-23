@@ -1,0 +1,146 @@
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { basename } from "node:path";
+
+import { collectAnnotations, DocError, listMarkdown, readDoc, saveAnnotations, searchMarkdown } from "./annotate-docs.js";
+import { formatForAgent } from "./annotations.js";
+
+const PAGE = new URL("./annotate-page/", import.meta.url);
+/** The page's own files, by the path they are served at. */
+const ASSETS = {
+	"/": ["index.html", "text/html; charset=utf-8"],
+	"/assets/page.css": ["page.css", "text/css; charset=utf-8"],
+	"/assets/page.js": ["page.js", "text/javascript; charset=utf-8"],
+	"/assets/anchor.js": ["anchor.js", "text/javascript; charset=utf-8"],
+};
+const HEADERS = {
+	"Cache-Control": "no-store",
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+const MAX_BODY = 4 * 1024 * 1024;
+
+/**
+ * Start the page's server for the markdown files under `root`, on this machine only.
+ *
+ * It listens on 127.0.0.1 and answers only requests addressed to that address (a page on
+ * another site cannot reach it by a rebound name), and writes only for same-origin JSON
+ * requests. `onDone` runs when the reader presses Done (without it the page has no Done button);
+ * `onSave(path)` runs after each save.
+ *
+ * @param {{ root: string, port?: number, onDone?: () => void, onSave?: (path: string) => void }} options
+ * @returns {Promise<{ url: string, port: number, docUrl: (path?: string) => string, close: () => Promise<void> }>}
+ */
+export async function startAnnotateServer({ root, port = 0, onDone, onSave } = {}) {
+	let origins = new Set();
+	const server = createServer((request, response) => {
+		handle(request, response).catch((error) => {
+			const status = error instanceof DocError ? error.status : 500;
+			send(response, status, { error: error.message });
+		});
+	});
+
+	async function handle(request, response) {
+		const url = new URL(request.url, "http://127.0.0.1");
+		if (!origins.has(`http://${request.headers.host}`)) return send(response, 403, { error: "this server answers only its own address" });
+		const write = request.method !== "GET" && request.method !== "HEAD";
+		if (write) {
+			if (request.headers.origin && !origins.has(request.headers.origin)) return send(response, 403, { error: "cross-origin request" });
+			if (!/^application\/json\b/i.test(request.headers["content-type"] ?? "")) return send(response, 415, { error: "send application/json" });
+		}
+
+		if (request.method === "GET" && ASSETS[url.pathname]) {
+			const [file, type] = ASSETS[url.pathname];
+			return send(response, 200, await readFile(new URL(file, PAGE)), type);
+		}
+		const route = `${request.method} ${url.pathname}`;
+		const path = url.searchParams.get("path") ?? "";
+		switch (route) {
+			case "GET /api/files": {
+				const counts = new Map((await collectAnnotations(root)).map((d) => [d.path, d.annotations.length]));
+				const files = (await listMarkdown(root)).map((file) => ({ path: file, annotations: counts.get(file) ?? 0 }));
+				return send(response, 200, { root: basename(root), files, done: Boolean(onDone) });
+			}
+			case "GET /api/doc":
+				return send(response, 200, await readDoc(root, path));
+			case "PUT /api/doc": {
+				const body = await readJson(request);
+				const doc = await saveAnnotations(root, path, body.annotations);
+				onSave?.(path);
+				return send(response, 200, doc);
+			}
+			case "GET /api/search":
+				return send(response, 200, await searchMarkdown(root, url.searchParams.get("q") ?? ""));
+			case "GET /api/export":
+				return send(response, 200, { text: formatForAgent(await collectAnnotations(root, path)) });
+			case "POST /api/done":
+				send(response, 200, { ok: true });
+				onDone?.();
+				return;
+			default:
+				return send(response, 404, { error: `no such route: ${route}` });
+		}
+	}
+
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(port, "127.0.0.1", resolve);
+	});
+	const bound = server.address().port;
+	origins = new Set([`http://127.0.0.1:${bound}`, `http://localhost:${bound}`]);
+	const url = `http://127.0.0.1:${bound}`;
+	return {
+		url,
+		port: bound,
+		/** The page's address, opened on `path` (from the root) when given. */
+		docUrl: (path) => (path ? `${url}/#/${path.split("/").map(encodeURIComponent).join("/")}` : `${url}/`),
+		close: () =>
+			new Promise((resolve) => {
+				server.close(() => resolve());
+				server.closeAllConnections();
+			}),
+	};
+}
+
+function send(response, status, body, type = "application/json; charset=utf-8") {
+	if (response.headersSent) return;
+	const data = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+	response.writeHead(status, { ...HEADERS, "Content-Type": type, "Content-Length": data.length });
+	response.end(data);
+}
+
+async function readJson(request) {
+	const chunks = [];
+	let size = 0;
+	for await (const chunk of request) {
+		size += chunk.length;
+		if (size > MAX_BODY) throw new DocError(413, "request body too large");
+		chunks.push(chunk);
+	}
+	try {
+		const value = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+		if (!value || typeof value !== "object") throw new Error("not an object");
+		return value;
+	} catch {
+		throw new DocError(400, "the request body is not a JSON object");
+	}
+}
+
+/**
+ * Open `url` in the reader's browser. Best effort: when there is no opener (a server, a
+ * container) nothing happens, and the caller has printed the address anyway.
+ */
+export function openBrowser(url, { platform = process.platform, run = spawn } = {}) {
+	const [command, args] =
+		platform === "darwin" ? ["open", [url]] : platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
+	try {
+		const child = run(command, args, { stdio: "ignore", detached: true });
+		child.on?.("error", () => {});
+		child.unref?.();
+		return true;
+	} catch {
+		return false;
+	}
+}

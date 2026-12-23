@@ -28,7 +28,15 @@ Usage:
   shiftwork tui [--once] [--dir <path>]
                                 Full-screen dashboard: Queue, Agents, Cooldowns, Log, Resolved,
                                 GitHub (1–6, tab); n runs the selected ticket, r runs, s stops,
-                                d dry-runs, p pauses a feature, / searches, g dark-factory
+                                d dry-runs, p pauses a feature, a annotates the ticket or spec
+                                under the cursor in the browser, / searches, g dark-factory
+  shiftwork annotate [<file.md> | <dir>] [--list] [--no-open] [--port <n>] [--dir <path>]
+                                Read a markdown file (a spec, a ticket, a doc) in the browser
+                                and mark it up: select text, then comment, question, delete,
+                                verify, unclear or replace; f finds the selection in this file
+                                and the others. The annotations are saved in the document, in
+                                a block at its end, and printed when Done is pressed (Ctrl-C
+                                does the same); --list prints the ones already in the files
   shiftwork logs [<feature>/<NN>] [-f|--follow] [--raw] [--all] [--dir <path>]
                                 Read the agents' shift logs: the live runner's workers (else
                                 the latest log), or one ticket's current attempt (--all: every
@@ -131,6 +139,11 @@ try {
 		case "tickets":
 			process.exitCode = await tickets(rest);
 			break;
+		case "annotate": {
+			const { annotate } = await import("../src/annotate.js");
+			process.exitCode = await annotate(rest);
+			break;
+		}
 		case "graph": {
 			const { graph } = await import("../src/graph.js");
 			process.exitCode = await graph(rest);

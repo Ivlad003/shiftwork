@@ -1,14 +1,14 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openRunState, READY, RESOLVED } from "shiftwork-core";
 import { collectDryRunLines } from "./dry-run.js";
 import { featurePauseCommand } from "./feature-pause.js";
 
-/** The keys the TUI handles: r run · s stop (with handoff) · d dry-run · f feature filter · g dark-factory · p pause · / search · q quit. */
-export const TUI_KEYS = ["r", "s", "d", "f", "g", "p", "/", "q", "\x03"];
+/** The keys the TUI handles: r run · s stop (with handoff) · d dry-run · f feature filter · g dark-factory · p pause · a annotate · / search · q quit. */
+export const TUI_KEYS = ["r", "s", "d", "f", "g", "p", "a", "/", "q", "\x03"];
 
 /** The six tabs, switched with `1`–`6` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2) and GitHub (github-watch). */
 export const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github"];
@@ -324,6 +324,8 @@ export function reduceKey(state, key, dashboard = {}) {
 		}
 		case "p":
 			return pauseKey(state, dashboard);
+		case "a":
+			return annotateKey(state, dashboard);
 		case "n":
 			return startSelected(state, dashboard);
 		default:
@@ -593,6 +595,27 @@ function pauseKey(state, dashboard) {
 }
 
 /**
+ * `a`: open the document under the Queue or Resolved cursor in the annotate page (`shiftwork
+ * annotate`): a ticket row's ticket file, a feature row's `spec.md`. Emits
+ * { type: "annotate", path }; the executor starts the page's server once per TUI and opens the
+ * browser on the file. The other tabs have no document under the cursor.
+ */
+function annotateKey(state, dashboard) {
+	const norm = normalize(state, dashboard);
+	if (norm.tab !== "queue" && norm.tab !== "resolved") {
+		return { state: { ...norm, notice: "annotate: pick a ticket or a feature on the Queue or Resolved tab" }, effects: [] };
+	}
+	const row = actedRow(norm, dashboard);
+	if (!row?.feature) return { state: { ...norm, notice: "annotate: nothing under the cursor" }, effects: [] };
+	if (row.kind !== "ticket") {
+		return { state: { ...norm, notice: `opening ${row.feature}'s spec…` }, effects: [{ type: "annotate", path: join(".scratch", row.feature, "spec.md") }] };
+	}
+	const ticket = (dashboard?.tickets ?? []).find((t) => t.feature === row.feature && t.number === row.number);
+	if (!ticket?.path) return { state: { ...norm, notice: `annotate: ${row.feature}/${row.number} has no file` }, effects: [] };
+	return { state: { ...norm, notice: `opening ${row.feature}/${row.number}…` }, effects: [{ type: "annotate", path: ticket.path }] };
+}
+
+/**
  * `n`: start the selected Queue ticket, refused with a notice unless it is a ready frontier
  * ticket and no runner is live. A ticket of a paused feature is refused with the pause's own
  * words (`feature <f> is paused (p resumes it)`). On the Resolved tab every ticket is resolved,
@@ -742,8 +765,17 @@ function decodeCsiU(params) {
  * `onChange` fires after every change.
  * Effects are injectable so tests can drive them with a stub runner.
  */
-export function createTuiControls({ root, start, stop, plan, togglePause, onChange, onQuit } = {}) {
+export function createTuiControls({ root, start, stop, plan, togglePause, annotate, onChange, onQuit } = {}) {
+	// The annotate page's server, started by the first `a` and closed on quit.
+	let annotateServer = null;
 	const effects = {
+		annotate:
+			annotate ??
+			(async (root_, effect) => {
+				const opened = await openAnnotatePage(root_, effect.path, annotateServer);
+				annotateServer = opened.server;
+				return opened;
+			}),
 		"start-runner": start ??
 			((root_, effect) => startDetachedRunner(root_, { feature: effect.feature, ticket: effect.ticket, darkFactory: effect.darkFactory })),
 		"stop-runner": stop ?? writeStopFile,
@@ -799,7 +831,13 @@ export function createTuiControls({ root, start, stop, plan, togglePause, onChan
 					});
 					break;
 				}
+				case "annotate": {
+					const res = await effects.annotate(root, effect);
+					setView({ ...view, notice: `annotate: ${res.path} · ${res.url}` });
+					break;
+				}
 				case "quit":
+					await annotateServer?.close().catch(() => {});
 					quit();
 					break;
 			}
@@ -850,6 +888,24 @@ export function createTuiControls({ root, start, stop, plan, togglePause, onChan
 			return list;
 		},
 	};
+}
+
+/**
+ * Open `path` (absolute, or from the root) in the annotate page: start the page's server unless
+ * `server` is already running, then the browser on the file. Throws when the file is missing
+ * or is not markdown, before anything opens. `deps` replaces the server and the browser in tests.
+ *
+ * @returns {Promise<{ path: string, url: string, server: object }>}
+ */
+export async function openAnnotatePage(root, path, server = null, deps = {}) {
+	const { resolveDoc } = await import("./annotate-docs.js");
+	const { openBrowser, startAnnotateServer } = await import("./annotate-server.js");
+	const from = relative(root, resolve(root, path)).split(sep).join("/");
+	await resolveDoc(root, from);
+	const live = server ?? (await (deps.start ?? startAnnotateServer)({ root }));
+	const url = live.docUrl(from);
+	(deps.open ?? openBrowser)(url);
+	return { path: from, url, server: live };
 }
 
 /** Roots this process is starting a runner in right now: a second `r` mid-start is refused. */
