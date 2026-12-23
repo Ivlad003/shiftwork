@@ -20,7 +20,7 @@ import {
 	shouldReview,
 	skillCatalog,
 	validateConfig,
-} from "shiftwork-core";
+} from "./core/index.js";
 import { worktreesOn } from "./git.js";
 import { createJevClassifier } from "./jev.js";
 

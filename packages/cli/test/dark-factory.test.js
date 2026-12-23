@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 
-import { openRunState, openTracker } from "shiftwork-core";
+import { openRunState, openTracker } from "../src/core/index.js";
 
 import { darkFactoryRun, ghAuthMessage, ghInstallMessage, NO_GITHUB_CONFIG_MESSAGE } from "../src/dark-factory.js";
 import { missingLabelsMessage } from "../src/github-labels.js";

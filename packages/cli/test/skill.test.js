@@ -52,14 +52,14 @@ test("the shiftwork skill has valid frontmatter and existing files", () => {
 	}
 });
 
-test("pi-shiftwork packages the skill", () => {
-	const manifest = JSON.parse(readFileSync(path.join(repoRoot, "packages/pi/package.json"), "utf8"));
+test("the shiftwork package carries the skill for pi", () => {
+	const manifest = JSON.parse(readFileSync(path.join(repoRoot, "packages/cli/package.json"), "utf8"));
 	const skills = manifest.pi?.skills ?? [];
 	assert.ok(
 		skills.includes("./skills/shiftwork"),
 		`pi.skills lists ./skills/shiftwork (found: ${skills.join(", ")})`,
 	);
-	const packaged = path.join(repoRoot, "packages/pi", "skills/shiftwork");
+	const packaged = path.join(repoRoot, "packages/cli", "skills/shiftwork");
 	assert.ok(existsSync(path.join(packaged, "SKILL.md")), "the packaged skill directory contains SKILL.md");
 	assert.ok(manifest.files.includes("skills"), 'the npm tarball "files" include skills');
 });
@@ -107,15 +107,17 @@ test("packaged copies of the skill are in sync", () => {
 
 test("the README documents one install command per harness", () => {
 	const readme = readFileSync(path.join(repoRoot, "README.md"), "utf8");
-	assert.match(readme, /pi install npm:pi-shiftwork/, "pi: pi install npm:pi-shiftwork");
+	assert.match(readme, /pi install npm:shiftwork\b/, "pi: pi install npm:shiftwork");
 	assert.match(readme, /\/plugin marketplace add Ivlad003\/shiftwork/, "Claude Code: marketplace add");
 	assert.match(readme, /\/plugin install shiftwork@shiftwork/, "Claude Code: plugin install");
 	assert.match(readme, /\.agents\/skills\/shiftwork/, "OpenCode/Codex/Cursor: .agents/skills");
 });
 
-test("the pi-shiftwork prepack syncs into the repo root, not relative to packages/pi", () => {
-	// npm runs prepack with cwd = packages/pi; a cwd-relative sync would nest copies there.
-	execFileSync("node", ["../../scripts/sync-skills.mjs"], { cwd: path.join(repoRoot, "packages/pi"), encoding: "utf8" });
-	assert.equal(existsSync(path.join(repoRoot, "packages/pi/packages")), false);
-	assert.equal(existsSync(path.join(repoRoot, "packages/pi/plugins")), false);
+test("the package's prepack syncs into the repo root, not relative to packages/cli", () => {
+	// npm runs prepack with cwd = packages/cli; a cwd-relative sync would nest copies there.
+	const manifest = JSON.parse(readFileSync(path.join(repoRoot, "packages/cli/package.json"), "utf8"));
+	assert.equal(manifest.scripts?.prepack, "node ../../scripts/sync-skills.mjs");
+	execFileSync("node", ["../../scripts/sync-skills.mjs"], { cwd: path.join(repoRoot, "packages/cli"), encoding: "utf8" });
+	assert.equal(existsSync(path.join(repoRoot, "packages/cli/packages")), false);
+	assert.equal(existsSync(path.join(repoRoot, "packages/cli/plugins")), false);
 });

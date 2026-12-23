@@ -131,7 +131,7 @@ test("a rate-limit error cools codex and is reported as an error event", { timeo
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /rate limit/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	const classified = classifyError(error.message);
 	assert.equal(classified?.kind, "rate");
 	assert.equal(events.at(-1).type, "end");
@@ -148,7 +148,7 @@ test("a usage-limit error cools codex and is reported as an error event", { time
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /usage_limit_reached/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message)?.kind, "usage");
 	assert.equal(events.at(-1).type, "end");
 });

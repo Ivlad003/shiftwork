@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { formatTicketsTable, LIMIT_NAMES, loadConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, VERSION, workerLabel } from "shiftwork-core";
+import { formatTicketsTable, LIMIT_NAMES, loadConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, VERSION, workerLabel } from "../src/core/index.js";
 import { ensureShiftworkOnPath } from "../src/cli-path.js";
 
 ensureShiftworkOnPath();

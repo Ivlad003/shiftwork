@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { loadConfig, shiftworkPath, skillCatalog } from "shiftwork-core";
+import { loadConfig, shiftworkPath, skillCatalog } from "./core/index.js";
 
 import { resolveTrackerRoot } from "./tickets-check.js";
 

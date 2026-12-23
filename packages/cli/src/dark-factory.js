@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { openRunState, runFrontier } from "shiftwork-core";
+import { openRunState, runFrontier } from "./core/index.js";
 
 import { execIn } from "./exec.js";
 import { createGitHub, ghPreFlight, ghAuthMessage, ghInstallMessage, oneLine } from "./github.js";

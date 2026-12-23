@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseTicket } from "shiftwork-core";
+import { parseTicket } from "../src/core/index.js";
 
 import { findAll, findQuote, lowerSameLength, squash } from "../src/annotate-page/anchor.js";
 import {

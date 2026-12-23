@@ -3,7 +3,7 @@
 // state with one worker in progress and waits for the STOP file.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "../../src/core/index.js";
 
 const root = process.cwd();
 const state = openRunState(root);

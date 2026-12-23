@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { stateDir, WORKER_PROMPT } from "shiftwork-core";
+import { stateDir, WORKER_PROMPT } from "./core/index.js";
 import { discoverOllamaModels, ollamaHost, ollamaUnavailableMessage, writeOllamaProvider } from "./ollama.js";
 
 /** A starter config: every tier gets `model` when given, otherwise CHANGE-ME placeholders. */

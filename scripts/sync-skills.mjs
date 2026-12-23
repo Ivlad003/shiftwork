@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Syncs the canonical skill `skills/shiftwork/` into its two packaged copies:
-// `packages/pi/skills/shiftwork/` (the pi-shiftwork npm tarball cannot reach
-// outside the package, so the skill must live inside it) and
+// `packages/cli/skills/shiftwork/` (the shiftwork npm tarball cannot reach
+// outside the package, so the skill pi loads from it must live inside it) and
 // `plugins/shiftwork/skills/shiftwork/` (the Claude Code plugin).
 // The test in packages/cli/test/skill.test.js fails when they drift;
 // run this after editing the skill.
@@ -10,7 +10,7 @@ import { cpSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 
 export const SKILL_DIR = "skills/shiftwork";
-export const SKILL_TARGETS = ["packages/pi/skills/shiftwork", "plugins/shiftwork/skills/shiftwork"];
+export const SKILL_TARGETS = ["packages/cli/skills/shiftwork", "plugins/shiftwork/skills/shiftwork"];
 
 /**
  * Recursively list a directory's files, as slash paths relative to it.
@@ -49,7 +49,7 @@ const invokedDirectly =
 	process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 
 if (invokedDirectly) {
-	// The repo root from this file, not the cwd: npm runs pi-shiftwork's prepack from packages/pi.
+	// The repo root from this file, not the cwd: npm runs the shiftwork package's prepack from packages/cli.
 	const { targets, files } = syncSkills(path.resolve(import.meta.dirname, ".."));
 	console.log(`skills/shiftwork -> ${targets.join(", ")} (${files.length} files)`);
 }

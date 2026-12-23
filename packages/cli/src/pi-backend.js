@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { classifyError } from "shiftwork-core";
+import { classifyError } from "./core/index.js";
 import { registerChild } from "./signal-stop.js";
 import { runAgent } from "./spawn-agent.js";
 
@@ -86,7 +86,7 @@ function packageRootOf(file) {
  * The pi backend: every shift is a fresh `pi --mode rpc --no-session` process (ADR-0002).
  * The user's global pi extensions (widgets, MCP, provider add-ons) are not loaded into a shift:
  * pi runs with `--no-extensions`, which keeps explicit `-e <path>` in `args` working. The
- * pi-shiftwork extension is not needed in a worker (the runner already restricts skills per
+ * Shiftwork's own pi extension (`src/pi`) is not needed in a worker (the runner already restricts skills per
  * route). With the default `isolateExtensions: "auto"`, a model pi does not list without its
  * extensions (a provider an extension registers) runs with them loaded; `true` always isolates,
  * `false` never does.

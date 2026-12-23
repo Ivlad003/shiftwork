@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { loadTickets, RESOLVED, shiftworkPath } from "shiftwork-core";
+import { loadTickets, RESOLVED, shiftworkPath } from "./core/index.js";
 
 import { issueSection } from "./github-body.js";
 import { postKey } from "./github-post.js";

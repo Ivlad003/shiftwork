@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { loadConfig, openRepoTracker, openTracker, READY, RESOLVED, ticketSection } from "shiftwork-core";
+import { loadConfig, openRepoTracker, openTracker, READY, RESOLVED, ticketSection } from "./core/index.js";
 import { TAIL_CHARS } from "./verify.js";
 
 /**

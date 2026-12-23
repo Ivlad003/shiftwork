@@ -72,7 +72,7 @@ test("a usage-limit error cools claude and is reported as an error event", { tim
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /usage limit reached/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	const classified = classifyError(error.message);
 	assert.equal(classified?.kind, "usage");
 	assert.equal(classified?.resetAt?.toISOString(), new Date(resetsAt * 1000).toISOString());

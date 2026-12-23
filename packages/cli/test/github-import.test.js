@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseTicket } from "shiftwork-core";
+import { parseTicket } from "../src/core/index.js";
 
 import { importIssues, readIssueState, slugifyTitle } from "../src/github-import.js";
 

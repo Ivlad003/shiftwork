@@ -101,7 +101,7 @@ test("a usage-limit result is reported as an error event that classifies as a us
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /usage limit/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message)?.kind, "usage");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" });
 	assert.equal(events.filter((e) => e.type === "turn").length, 1, "the assistant message before the failure still counts");
@@ -125,7 +125,7 @@ test("a missing cursor-agent binary returns an error shift that ends immediately
 
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error && /cursor-agent: command not found/.test(error.message));
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message), null, "a missing binary is not a provider limit");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" });
 	assert.ok(shift.warnings.some((w) => /not available/.test(w) && /cursor-agent/.test(w)));
@@ -138,7 +138,7 @@ test("a logged-out cursor-agent ('Not logged in') makes the backend unavailable 
 	assert.ok(error);
 	assert.match(error.message, /backend not available/i);
 	assert.match(error.message, /not logged in/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message), null, "an auth failure must not classify as a provider limit");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" });
 	assert.ok(shift.warnings.some((w) => /not available/.test(w)));
@@ -156,7 +156,7 @@ test("an 'Authentication required' failure at run time is also reported as unava
 	assert.ok(error);
 	assert.match(error.message, /backend not available/i);
 	assert.match(error.message, /Authentication required/);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message), null, "an auth failure must not classify as a provider limit");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" });
 });
@@ -261,7 +261,7 @@ test("the Cursor mapper counts one turn per assistant message, carries the resul
 });
 
 test("a long run's summed input is never reported as context fill", async () => {
-	const { applyProfileContext, createMeter } = await import("shiftwork-core");
+	const { applyProfileContext, createMeter } = await import("../src/core/index.js");
 	// 40 model calls of about 60k tokens each: the result's usage is their sum, 12 windows of 200k.
 	const map = createCursorMapper();
 	const events = [map({ type: "system", subtype: "init", model: "Auto" })];

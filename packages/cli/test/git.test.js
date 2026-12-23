@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openTracker, runFrontier, validateConfig, withLock } from "shiftwork-core";
+import { openTracker, runFrontier, validateConfig, withLock } from "../src/core/index.js";
 import { createGitWorkspace, isGitRepo, worktreesOn } from "../src/git.js";
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();

@@ -181,7 +181,7 @@ CLI-бекенд треба окремо встановити й залогін�
 
 Після кожної зміни Shiftwork дописує звіт у `## Comments` тікета: модель, витрати, час, результат Verify і що сталося далі. Агенти лишають там нотатки `### Handoff` для наступної зміни.
 
-Тікети можна писати вручну або доручити агенту через skills mattpocock `/to-spec` і `/to-tickets`. Зміни OpenSpec (`openspec/changes/`) теж підтримуються, див. [README core](../packages/core/README.md#openspec-tracker).
+Тікети можна писати вручну або доручити агенту через skills mattpocock `/to-spec` і `/to-tickets`. Зміни OpenSpec (`openspec/changes/`) теж підтримуються, див. [README пакета](../packages/cli/README.md#openspec-tracker).
 
 ### Skills для кожного tier
 

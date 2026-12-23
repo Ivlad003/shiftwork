@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { loadTickets, READY, RESOLVED } from "shiftwork-core";
+import { loadTickets, READY, RESOLVED } from "./core/index.js";
 
 import { blockerCycles, resolveTrackerRoot } from "./tickets-check.js";
 

@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { classifyError } from "shiftwork-core";
+import { classifyError } from "../src/core/index.js";
 import { createClaudeBackend } from "../src/claude-backend.js";
 import { createCodexBackend } from "../src/codex-backend.js";
 import { createCursorBackend } from "../src/cursor-backend.js";

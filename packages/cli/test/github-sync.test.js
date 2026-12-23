@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { openTracker, parseTicket } from "shiftwork-core";
+import { openTracker, parseTicket } from "../src/core/index.js";
 
 import { importIssues, readIssueState, writeIssueState } from "../src/github-import.js";
 import { replaceIssueSection } from "../src/github-body.js";

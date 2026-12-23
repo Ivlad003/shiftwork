@@ -19,6 +19,7 @@
 - [GitHub is an import source, not the tracker](docs/adr/0006-github-is-an-import-source.md)
 - [Dual shifts: two candidates, then a merge shift](docs/adr/0007-dual-shifts.md)
 - [Focus and the advisor: inputs to a shift, never runner decisions](docs/adr/0008-focus-and-advisor.md)
+- [One published package: the CLI, the core and the pi extension are `shiftwork`](docs/adr/0009-one-published-package.md)
 
 ## Specs
 
@@ -29,7 +30,5 @@
 
 ## Packages
 
-- [shiftwork (CLI)](packages/cli/README.md): The `shiftwork` command: init, run, status, verify gates, review shifts.
-- [shiftwork-core](packages/core/README.md): Ticket parsing and the frontier, with no pi/OpenCode dependencies.
-- [pi-shiftwork](packages/pi/README.md): The pi package (`pi install npm:pi-shiftwork`).
+- [shiftwork](packages/cli/README.md): One package: the `shiftwork` command (init, run, status, verify gates, review shifts), the pi extension (`pi install npm:shiftwork`) and the core library `shiftwork/core` (ticket parsing and the frontier, with no pi/OpenCode dependencies).
 - [opencode-shiftwork](packages/opencode/README.md): The OpenCode V2 plugin (in development).

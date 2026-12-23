@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { loadTickets, READY } from "shiftwork-core";
+import { loadTickets, READY } from "./core/index.js";
 
 import { execIn } from "./exec.js";
 

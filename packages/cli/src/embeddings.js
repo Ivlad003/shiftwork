@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { shiftworkPath } from "shiftwork-core";
+import { shiftworkPath } from "./core/index.js";
 
 /**
  * The embedding model behind the search by meaning of `shiftwork annotate`: any server that

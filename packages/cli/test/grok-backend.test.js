@@ -68,7 +68,7 @@ test("a plan-limit error cools grok and is reported as an error event", { timeou
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /weekly limit/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message)?.kind, "usage");
 	assert.deepEqual(events.at(-1), { type: "end", stopReason: "error" }, "grok exits 0 even on a fatal error");
 });

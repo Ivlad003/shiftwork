@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, VERSION, workerLabel } from "shiftwork-core";
+import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, VERSION, workerLabel } from "./core/index.js";
 import { formatBudget } from "./dry-run.js";
 import { readIssueState } from "./github-import.js";
 import { parsePostKey } from "./github-post.js";

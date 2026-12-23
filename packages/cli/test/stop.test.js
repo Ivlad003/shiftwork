@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "../src/core/index.js";
 import { stop } from "../src/stop.js";
 
 const bin = fileURLToPath(new URL("../bin/shiftwork.js", import.meta.url));

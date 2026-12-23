@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { LEGACY_DIR, legacyFiles, SHIFTWORK_DIR } from "shiftwork-core";
+import { LEGACY_DIR, legacyFiles, SHIFTWORK_DIR } from "./core/index.js";
 
 import { JOBS_FILE, JOBS_STATE_FILE } from "./jobs.js";
 import { hasLegacySkillsExclude, LEGACY_SKILLS_EXCLUDE, withoutLegacySkillsExclude } from "./skills-exclude.js";

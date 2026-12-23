@@ -2,7 +2,7 @@
 
 > **Shiftwork** — моделі працюють змінами: кожен тікет отримує свіжу «зміну» (новий контекст), а коли модель вичерпала свій бюджет чи ліміт, вона передає зміну (handoff) наступній моделі, зокрема від іншого провайдера.
 
-Пакети: `shiftwork-core`, `shiftwork` (CLI), `pi-shiftwork`, `opencode-shiftwork`.
+Пакети: `shiftwork` (CLI, ядро `shiftwork/core` і розширення для pi в одному пакеті) та `opencode-shiftwork`. До 0.4.0 ядро й розширення були окремими пакетами `shiftwork-core` і `pi-shiftwork` — так їх названо далі в цьому документі; див. ADR-0009.
 
 Дата: 2026-09-30 · pi `0.99.1` (npm `@earendil-works/pi-coding-agent`) · локально: Node 24.20, Claude Code 2.1.285, codex-cli 0.155.1, opencode 2.0.19
 

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { loadTickets } from "shiftwork-core";
+import { loadTickets } from "../src/core/index.js";
 
 import {
 	globFiles,

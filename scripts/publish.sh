@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Publishes all Shiftwork packages to npm. Core goes first, because the other packages depend on it.
+# Publishes the Shiftwork packages to npm: `shiftwork` (packages/cli: the CLI, the core library and
+# the pi extension in one package) and the `opencode-shiftwork` stub.
 # A version that is already on npm is skipped, so running it again is safe.
 #
 # By hand: `npm login`, then `npm run publish:all`.
@@ -15,7 +16,7 @@ else
   echo "npm user: $user"
 
   # A name that already exists must be ours; otherwise npm answers with a confusing 403/404.
-  for pkg in core cli pi opencode; do
+  for pkg in cli opencode; do
     name=$(node -p "require('./packages/$pkg/package.json').name")
     owners=$(npm owner ls "$name" 2>/dev/null || true)
     if [[ -n "$owners" ]] && ! grep -q "^$user " <<<"$owners"; then
@@ -30,7 +31,7 @@ note() {
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then echo "- $1" >>"$GITHUB_STEP_SUMMARY"; fi
 }
 
-for pkg in core cli pi opencode; do
+for pkg in cli opencode; do
   name=$(node -p "require('./packages/$pkg/package.json').name")
   version=$(node -p "require('./packages/$pkg/package.json').version")
   # Published only when npm answers with this very version: an error or an empty answer is not a yes.

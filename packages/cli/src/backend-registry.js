@@ -1,4 +1,4 @@
-import { parseModelRef } from "shiftwork-core";
+import { parseModelRef } from "./core/index.js";
 import { createClaudeBackend } from "./claude-backend.js";
 import { createCodexBackend } from "./codex-backend.js";
 import { createCursorBackend } from "./cursor-backend.js";

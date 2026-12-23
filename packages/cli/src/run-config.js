@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { shiftworkPath, validateConfig } from "shiftwork-core";
+import { shiftworkPath, validateConfig } from "./core/index.js";
 
 /**
  * The config one `shiftwork run` works with: the loaded config with this run's flags applied,

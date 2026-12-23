@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
-import { openTracker } from "shiftwork-core";
+import { openTracker } from "./core/index.js";
 
 import { applyAnnotations, normalizeAnnotations, splitAnnotations } from "./annotations.js";
 import { renderMarkdown } from "./markdown.js";

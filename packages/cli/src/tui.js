@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { loadConfig } from "shiftwork-core";
+import { loadConfig } from "./core/index.js";
 import { collectDashboardState, dashboardLayout, REFRESH_MS, renderDashboard } from "./dashboard.js";
 import { createTuiControls, decodeKeys, mouseAction } from "./tui-controls.js";
 

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "../src/core/index.js";
 import { collectDashboardState, createShiftLogger, currentShiftLogName, dashboardLayout, formatLogLine, LOG_TAIL_BYTES, renderDashboard, tailShiftLog } from "../src/dashboard.js";
 import { queueRows } from "../src/tui-controls.js";
 import { interactive, loadPiTui, RESTORE_TERMINAL, restoreTerminalOnExit, tui, tuiScreen } from "../src/tui.js";

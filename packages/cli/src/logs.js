@@ -2,7 +2,7 @@ import { watch } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "./core/index.js";
 import { currentShiftLogName, shiftLogSlot } from "./dashboard.js";
 
 /** How often `-f` looks for new lines, new attempt files and the runner's liveness when fs.watch says nothing. */

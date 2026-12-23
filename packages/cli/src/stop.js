@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "./core/index.js";
 
 export const USAGE = `Usage: shiftwork stop [--dark-factory] [--wait [sec]] [--force] [--dir <path>]
 

@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openRunState } from "shiftwork-core";
+import { openRunState } from "../src/core/index.js";
 import { formatEvent, listShiftLogs, logs, readFrom } from "../src/logs.js";
 
 const AT = "2026-10-03T17:31:15.086Z";

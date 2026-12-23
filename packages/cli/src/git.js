@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { withLock } from "shiftwork-core";
+import { withLock } from "./core/index.js";
 
 import { execIn } from "./exec.js";
 

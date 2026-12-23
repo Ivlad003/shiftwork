@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { classifyError } from "shiftwork-core";
+import { classifyError } from "./core/index.js";
 import { execIn } from "./exec.js";
 import { hintLegacySkillsExclude } from "./skills-exclude.js";
 import { exitError, runAgent, spawnAgent } from "./spawn-agent.js";

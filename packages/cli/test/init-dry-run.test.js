@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openTracker, validateConfig } from "shiftwork-core";
+import { openTracker, validateConfig } from "../src/core/index.js";
 import { advisorColumn, collectDryRunLines, dryRunFrontier, dualColumn, formatDryRunLine } from "../src/dry-run.js";
 
 const bin = fileURLToPath(new URL("../bin/shiftwork.js", import.meta.url));

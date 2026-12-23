@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { CLAIMED, loadTickets, openTracker, parseTicket, RESOLVED, shiftworkPath, withLock } from "shiftwork-core";
+import { CLAIMED, loadTickets, openTracker, parseTicket, RESOLVED, shiftworkPath, withLock } from "./core/index.js";
 
 import { installSignalStop, registerChild } from "./signal-stop.js";
 

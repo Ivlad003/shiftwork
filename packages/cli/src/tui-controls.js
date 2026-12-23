@@ -3,7 +3,7 @@ import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openRunState, READY, RESOLVED } from "shiftwork-core";
+import { openRunState, READY, RESOLVED } from "./core/index.js";
 import { collectDryRunLines } from "./dry-run.js";
 import { featurePauseCommand } from "./feature-pause.js";
 import { termMatch, tokenize } from "./search-index.js";

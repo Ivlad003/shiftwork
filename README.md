@@ -26,11 +26,11 @@ One install command per harness (the same skill: writing tickets, running the ru
 
 | Harness | Command |
 | --- | --- |
-| [pi](https://pi.dev) | `pi install npm:pi-shiftwork` |
+| [pi](https://pi.dev) | `pi install npm:shiftwork` |
 | Claude Code | `/plugin marketplace add Ivlad003/shiftwork`, then `/plugin install shiftwork@shiftwork` |
 | OpenCode · Codex · Cursor | `npx degit Ivlad003/shiftwork/skills/shiftwork .agents/skills/shiftwork` |
 
-The skill lives at [`skills/shiftwork/`](skills/shiftwork/SKILL.md) (packaged into [`packages/pi`](packages/pi) and the Claude Code plugin in [`plugins/shiftwork`](plugins/shiftwork); `npm run sync-skills` refreshes the copies). To keep it on a checkout instead of a one-off copy, link it: `ln -s <shiftwork-checkout>/skills/shiftwork .agents/skills/shiftwork`.
+The skill lives at [`skills/shiftwork/`](skills/shiftwork/SKILL.md) (packaged into the npm package, [`packages/cli`](packages/cli), and the Claude Code plugin in [`plugins/shiftwork`](plugins/shiftwork); `npm run sync-skills` refreshes the copies). To keep it on a checkout instead of a one-off copy, link it: `ln -s <shiftwork-checkout>/skills/shiftwork .agents/skills/shiftwork`.
 
 ## Quick start
 
@@ -45,10 +45,10 @@ Needs Node ≥ 22 and [pi](https://pi.dev) (`npm i -g @earendil-works/pi-coding-
 
 | Package | npm | What |
 |---|---|---|
-| [`shiftwork`](packages/cli) | [npmjs.com/package/shiftwork](https://www.npmjs.com/package/shiftwork) | CLI (`npx shiftwork`) |
-| [`shiftwork-core`](packages/core) | [npmjs.com/package/shiftwork-core](https://www.npmjs.com/package/shiftwork-core) | Ticket parsing and frontier, with no pi or OpenCode dependencies |
-| [`pi-shiftwork`](packages/pi) | [npmjs.com/package/pi-shiftwork](https://www.npmjs.com/package/pi-shiftwork) | pi package (`pi install npm:pi-shiftwork`) |
+| [`shiftwork`](packages/cli) | [npmjs.com/package/shiftwork](https://www.npmjs.com/package/shiftwork) | Everything in one package: the CLI (`npx shiftwork`), the pi extension with the `/shift` command (`pi install npm:shiftwork`) and the core library (`import … from "shiftwork/core"`: ticket parsing and the frontier, with no pi or OpenCode dependencies) |
 | [`opencode-shiftwork`](packages/opencode) | [npmjs.com/package/opencode-shiftwork](https://www.npmjs.com/package/opencode-shiftwork) | OpenCode V2 plugin (in development) |
+
+Up to 0.4.0 the core and the pi extension were packages of their own, `shiftwork-core` and `pi-shiftwork`. Since 0.5.0 both are part of `shiftwork`: import from `shiftwork/core` instead of `shiftwork-core`, and in pi run `pi remove npm:pi-shiftwork`, then `pi install npm:shiftwork`.
 
 ## License
 

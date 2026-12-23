@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { validateConfig } from "shiftwork-core";
+import { validateConfig } from "../src/core/index.js";
 import { runConfig, startRun } from "../src/run-config.js";
 
 /** A temp repo root with the given files: { ".shiftwork/shiftwork-worker.md": "…" }. */

@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { applyStatusLine, CLAIMED, GITHUB_LABEL_DEFAULTS, READY, RESOLVED } from "shiftwork-core";
+import { applyStatusLine, CLAIMED, GITHUB_LABEL_DEFAULTS, READY, RESOLVED } from "./core/index.js";
 
 import { execIn } from "./exec.js";
 import { appendClarification, bodyWithoutQuestions, replaceIssueSection, upsertQuestions } from "./github-body.js";

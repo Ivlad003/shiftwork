@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { detectTracker, loadConfig, setSpecStatus } from "shiftwork-core";
+import { detectTracker, loadConfig, setSpecStatus } from "./core/index.js";
 
 /**
  * `shiftwork feature pause|resume <feature>`: the spec's Status line is the

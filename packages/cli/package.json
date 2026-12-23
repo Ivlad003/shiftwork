@@ -1,7 +1,7 @@
 {
   "name": "shiftwork",
-  "version": "0.4.0",
-  "description": "Shiftwork CLI: autonomous agents working in shifts - a fresh context per ticket, model handoff on budgets and provider limits (pi, Claude Code, Codex, OpenCode).",
+  "version": "0.5.0",
+  "description": "Shiftwork: autonomous coding agents working in shifts - a fresh context per ticket, model handoff on budgets and provider limits (pi, Claude Code, Codex, OpenCode). The CLI, the pi extension and the core library in one package.",
   "license": "MIT",
   "author": "ivlad003 <ivlad003@gmail.com>",
   "homepage": "https://github.com/Ivlad003/shiftwork#readme",
@@ -30,19 +30,40 @@
     "claude-code",
     "codex",
     "openrouter",
-    "ralph-loop"
+    "ralph-loop",
+    "pi-package",
+    "pi-coding-agent",
+    "tickets",
+    "llm"
   ],
   "bin": {
-    "shiftwork": "./bin/shiftwork.js"
+    "shiftwork": "bin/shiftwork.js"
+  },
+  "exports": {
+    "./core": {
+      "types": "./src/core/index.d.ts",
+      "default": "./src/core/index.js"
+    },
+    "./bin/shiftwork.js": "./bin/shiftwork.js",
+    "./package.json": "./package.json"
+  },
+  "pi": {
+    "extensions": [
+      "./src/pi/index.ts"
+    ],
+    "skills": [
+      "./skills/shiftwork"
+    ]
   },
   "files": [
     "bin",
     "src",
+    "skills",
     "README.md",
     "LICENSE"
   ],
-  "dependencies": {
-    "shiftwork-core": "0.4.0"
+  "scripts": {
+    "prepack": "node ../../scripts/sync-skills.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.99.0"

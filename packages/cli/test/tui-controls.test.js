@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { openRunState, RESOLVED } from "shiftwork-core";
+import { openRunState, RESOLVED } from "../src/core/index.js";
 import { collectDryRunLines } from "../src/dry-run.js";
 import { createTuiControls, decodeKeys, githubRows, mouseAction, queueRows, reduceKey, reduceMouse, resolvedRows, STOP_FILE_REFUSAL, startDetachedRunner, writeStopFile } from "../src/tui-controls.js";
 

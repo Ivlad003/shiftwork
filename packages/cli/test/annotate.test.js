@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { loadTickets, openTracker } from "shiftwork-core";
+import { loadTickets, openTracker } from "../src/core/index.js";
 
 import { annotate, resolveTarget } from "../src/annotate.js";
 import { collectAnnotations, listMarkdown, plainLine, readDoc, resolveDoc, saveAnnotations, searchMarkdown, searchText } from "../src/annotate-docs.js";

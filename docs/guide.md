@@ -184,7 +184,7 @@ After each shift, Shiftwork appends a report to the ticket's `## Comments`: the 
 
 **Research found missing mid-shift.** An implementation shift that finds the missing piece is reading (code, docs, an external API), not a human's answer, ends with `<shiftwork:needs-research reason="…"/>` instead of needs-info. The runner then files the next-numbered `Type: research` ticket in the same feature (`Research: <reason>`, Verify `` `test -s .scratch/<feature>/research.md` ``), adds its number to the ticket's `Blocked by`, and keeps the ticket `ready-for-agent` with its branch: the frontier works the research ticket first, then the ticket again, in the same run, with no human in between. The report says `- Outcome: needs-research: <reason> → <feature>/<NN>`, and it is not a failed attempt. One research rollback per ticket: a second marker is needs-info with its reason, as is the marker under the OpenSpec tracker, which cannot file tickets. When both markers are present, needs-info wins.
 
-You can write tickets by hand, or have an agent write them with the mattpocock skills `/to-spec` and `/to-tickets`. OpenSpec changes (`openspec/changes/`) work too; see the [core README](../packages/core/README.md#openspec-tracker).
+You can write tickets by hand, or have an agent write them with the mattpocock skills `/to-spec` and `/to-tickets`. OpenSpec changes (`openspec/changes/`) work too; see the [package README](../packages/cli/README.md#openspec-tracker).
 
 ### Skills per tier
 

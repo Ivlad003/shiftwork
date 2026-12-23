@@ -1,4 +1,4 @@
-import { GITHUB_LABELS_IN_REQUIRED } from "shiftwork-core";
+import { GITHUB_LABELS_IN_REQUIRED } from "./core/index.js";
 
 import { execIn } from "./exec.js";
 import { createGitHub, ghPreFlight } from "./github.js";

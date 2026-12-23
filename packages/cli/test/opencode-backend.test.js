@@ -65,7 +65,7 @@ test("a recorded real OpenCode transcript maps to two turns, the reply text, the
 });
 
 test("each message is one turn with its own tokens and its cost counted once, whether its text or its usage comes first", async () => {
-	const { createMeter } = await import("shiftwork-core");
+	const { createMeter } = await import("../src/core/index.js");
 	// The recording, completed with the step_finish its second message was cut off before.
 	const second = { type: "step_finish", part: { messageID: "part_006", type: "step-finish", reason: "stop", cost: 0.0030123, tokens: { input: 105, output: 25, reasoning: 0, cache: { read: 10400, write: 0 } } } };
 	const map = createOpencodeMapper();
@@ -94,7 +94,7 @@ test("a usage-limit error cools opencode and is reported as an error event", { t
 	const error = events.find((e) => e.type === "error");
 	assert.ok(error);
 	assert.match(error.message, /usage limit reached/i);
-	const { classifyError } = await import("shiftwork-core");
+	const { classifyError } = await import("../src/core/index.js");
 	assert.equal(classifyError(error.message)?.kind, "usage");
 	assert.equal(events.at(-1).type, "end");
 });

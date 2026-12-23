@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { classifyError } from "shiftwork-core";
+import { classifyError } from "./core/index.js";
 import { exitError, runAgent, spawnAgent } from "./spawn-agent.js";
 
 /**
