@@ -1,0 +1,48 @@
+name: Publish to npm
+
+# A release is a push to main that changes a version in packages/*/package.json.
+# The job runs the tests, then scripts/publish.sh, which publishes every package whose
+# version is not on npm yet and skips the rest, so a run with nothing new publishes nothing
+# and a failed run can be started again ("Run workflow" below, or "Re-run jobs").
+#
+# npm signs in through trusted publishing (OIDC): there is no token in the repo's secrets.
+# Each package names this file as its trusted publisher on npmjs.com
+# (the package → Settings → Trusted publishing → GitHub Actions: Ivlad003 / shiftwork / publish.yml).
+# Renaming this file breaks that link until the packages are pointed at the new name.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/*/package.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # the OIDC token npm exchanges for the right to publish
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # A fork has no trusted publisher: it would only fail.
+    if: github.repository == 'Ivlad003/shiftwork'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Trusted publishing needs npm 11.5.1 or later; Node 24 ships one.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - run: npm test
+
+      - run: npm run publish:all
