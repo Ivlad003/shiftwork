@@ -199,6 +199,40 @@ Skills are folders with a `SKILL.md`. Name where they live (full or repo-relativ
 
 When the tier has a `skills` list (an empty one too) or the ticket has a `Skills:` line, every shift report (the dual merge's too) says which groups the shift got, the preloaded ones marked: `- Skills: core (preloaded), design`, or `- Skills: none` when no group is left. A shift whose tier has no `skills` key and whose ticket has no `Skills:` line keeps every skill its backend finds and gets no such line.
 
+### Rules assembled per ticket: the context gate
+
+A preloaded skill is the same text for every ticket. A context-gate skill is assembled for the ticket instead: a command in your repo decides, from the ticket and the files it touches, which parts of the rules apply, and the runner preloads only those. Off until the config turns it on:
+
+```json
+"skillSources": { "billing": ".claude/skills/billing" },
+"skillGroups":  { "billing": ["billing"] },
+"tiers": { "quick": { "chain": ["…"], "skills": ["billing"], "preload": ["billing"] } },
+"contextGate": { "enabled": true, "skills": ["billing"] }
+```
+
+| Field | What it does |
+|---|---|
+| `enabled` | Absent or `false`: off. |
+| `skills` | Skill source names (keys of `skillSources`); at least one while enabled. Each matters only where a tier preloads it. |
+| `command` | The program and its first arguments, as an array or a string split on spaces (default `"node gate.mjs"`). Run in the shift's working tree, without a shell. |
+| `timeoutSec` | How long one render may take (default 20). |
+| `maxChars` | The longest text one render may add to a shift's starting context (default 20000). |
+
+The skill source stays what it is today: the skill's loader, a short `SKILL.md` that tells an agent to run the command. Where a tier only grants the skill, nothing changes: the shift sees it in its skill list and runs the command itself. Where a tier preloads it, the runner runs the command before every worker shift (each dual candidate too; never a review shift, an advisor call or a focus call):
+
+```
+node gate.mjs render billing --json --task "<ticket text>" --files src/pay.js,src/refund.js --set type=bug --set tier=quick …
+```
+
+- The skill's name is the `name` in the loader's frontmatter, else its directory's name.
+- `--task` is the ticket's title and text above its Comments, without the lines the runner reads for itself (`Status`, `Type`, `Verify`, …), at most 4000 characters.
+- `--files`, at most 40: the files the ticket's branch has changed so far (so a retry or a handoff asks about more than the first shift did), the paths the ticket names, and, when focus is on for the ticket, its pointers that are code. Left out when no file is known.
+- `--set`: what only the runner knows: `runner=shiftwork`, `type`, `tier`, `backend`, `provider`, `model`, `attempt`, `feature`, and `dual` for a dual-shift candidate.
+
+The command prints one JSON object: `{ "text": "<the rules>", "included": ["money", "idempotency"], "skipped": [{ "id": "stripe" }] }`. The runner puts the text in a file of its own, outside the repo, under a heading that says which files the rules were assembled for and which parts were left out, with the command to run for other files below it (it carries the same `--set` facts, so the shift's own render selects the same parts); the backend gets that file in the loader's place. The command must be in the repo's commits, since it runs in the ticket's worktree.
+
+The shift report says what the shift got, after the `- Skills:` line: `- Context gate: billing: money, idempotency (2 files, 1299 chars)`. A render that fails (the command is missing, takes longer than `timeoutSec`, prints no rules, or more than `maxChars`) leaves the loader preloaded, as without the block, and the line says why: `- Context gate: billing: failed (<reason>), loader preloaded`. It never stops a shift.
+
 ### Focus: what a shift reads first
 
 Focus is off until the config turns it on. With it on, each time the runner takes a ticket, before its first shift (and before a dual round or its worktree), it picks by code, with no model call, what the ticket is about:

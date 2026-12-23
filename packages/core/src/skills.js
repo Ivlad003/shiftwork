@@ -257,6 +257,18 @@ function fairShare(costs, budget) {
 	return Number.POSITIVE_INFINITY;
 }
 
+/**
+ * The name a skill gives itself: the `name` of its `SKILL.md` frontmatter, else its directory's
+ * name (also for a file that cannot be read). `target` is a skill file or a skill directory.
+ *
+ * @param {string} target
+ * @returns {Promise<string>}
+ */
+export async function skillName(target) {
+	const { path, fields } = await readSkill(target);
+	return oneLine(fields.name) || skillDirName(path);
+}
+
 /** The skill file a source path names (a directory: its SKILL.md) and its frontmatter fields. */
 async function readSkill(target) {
 	let path = target;

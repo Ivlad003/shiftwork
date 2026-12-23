@@ -7995,3 +7995,98 @@ test("advisor: an advisor call that ends with an error still counts its usage in
 	// 400 + the failed call's 200 + 100: the second call gets half of the 300 left, not of 500.
 	assert.equal(backend.shifts[3].request.route.budget.maxTokens, 150);
 });
+
+// Context gate: a preloaded skill `contextGate.skills` names is rendered for the ticket by the
+// injected `contextGate`, and the shift's route preloads the rendered file in its loader's place.
+
+async function gateRepo(tickets) {
+	const root = await makeRepo(tickets);
+	await mkdir(join(root, ".claude", "skills", "billing"), { recursive: true });
+	await writeFile(join(root, ".claude", "skills", "billing", "SKILL.md"), '---\nname: billing\ndescription: "Payments."\n---\nRun the render command.\n');
+	await mkdir(join(root, "src"), { recursive: true });
+	await writeFile(join(root, "src", "pay.js"), "export const pay = 1;\n");
+	return root;
+}
+
+const gateConfig = (contextGate = { enabled: true, skills: ["billing-rules"] }) => ({
+	thinking: "low",
+	maxAttempts: 2,
+	defaultTier: "standard",
+	tiers: { standard: { chain: ["fake/m1"], skills: ["billing", "core"], preload: ["billing", "core"] } },
+	skillGroups: { billing: ["billing-rules"], core: ["core-skill"] },
+	skillSources: { "billing-rules": ".claude/skills/billing", "core-skill": "/skills/core" },
+	...(contextGate ? { contextGate } : {}),
+});
+
+const gateTicket = () => ticket("01", "Fix the charge in `src/pay.js`", { extra: "**Type:** bug\n**Verify:** `done.txt`" });
+
+test("context gate: every shift preloads the rules rendered for its ticket, and its report says which parts", async () => {
+	const root = await gateRepo({ "f/01-a.md": gateTicket() });
+	const backend = fakeBackend([{ text: "Tried." }, { files: { "done.txt": "ok" } }]);
+	// The rendered file is the ticket's, written again for each shift: read it as each shift starts.
+	const preloaded = [];
+	const startShift = backend.startShift.bind(backend);
+	backend.startShift = async (request) => {
+		preloaded.push(await readFile(request.route.skills.preload[0], "utf8"));
+		return startShift(request);
+	};
+	const asked = [];
+	const contextGate = async (request) => {
+		asked.push(request);
+		return { text: `Money is integer cents (attempt ${request.facts.attempt}).`, included: ["money"], skipped: [{ id: "stripe" }] };
+	};
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), contextGate, config: gateConfig() });
+
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
+	// One render per shift, for the skill by its loader's name, about the file the ticket names.
+	assert.deepEqual(asked.map((r) => [r.skill, r.cwd, r.files, r.facts.attempt, r.facts.tier, r.facts.backend]), [
+		["billing", root, ["src/pay.js"], "1", "standard", "pi"],
+		["billing", root, ["src/pay.js"], "2", "standard", "pi"],
+	]);
+	assert.match(asked[0].task, /Fix the charge in `src\/pay\.js`/);
+	assert.doesNotMatch(asked[0].task, /Verify|done\.txt/);
+
+	// The backend is given the rendered file where the loader was; the other preload and the granted skills are as planned.
+	for (const [i, shift] of backend.shifts.entries()) {
+		const { preload, paths } = shift.request.route.skills;
+		assert.equal(preload.length, 2);
+		assert.equal(preload[1], "/skills/core");
+		assert.deepEqual(paths, [".claude/skills/billing", "/skills/core"]);
+		assert.match(preloaded[i], new RegExp(`^# Rules for this ticket: billing\\n[\\s\\S]*Money is integer cents \\(attempt ${i + 1}\\)\\.`));
+	}
+
+	const text = await ticketText(root, "f", "01-a.md");
+	assert.match(text, /### Shift 1 — pi fake\/m1 \(low\)\n- Skills: billing \(preloaded\), core \(preloaded\)\n- Context gate: billing: money \(1 file, \d+ chars\)\n- Ended: [\s\S]*- Outcome: new attempt/);
+	assert.match(text, /### Shift 2 — pi fake\/m1 \(low\)\n- Skills: billing \(preloaded\), core \(preloaded\)\n- Context gate: billing: money \(1 file, \d+ chars\)\n- Ended: [\s\S]*- Outcome: resolved/);
+});
+
+test("context gate: a render that fails leaves the loader preloaded, says so in the report, and the shift goes on", async () => {
+	const root = await gateRepo({ "f/01-a.md": gateTicket() });
+	const backend = fakeBackend([{ files: { "done.txt": "ok" } }]);
+	const contextGate = async () => {
+		throw new Error(`Cannot find module '${root}/gate.mjs'`);
+	};
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), contextGate, config: gateConfig() });
+
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
+	assert.deepEqual(backend.shifts[0].request.route.skills.preload, [".claude/skills/billing", "/skills/core"]);
+	assert.match(await ticketText(root, "f", "01-a.md"), /\n- Context gate: billing: failed \(Cannot find module 'gate\.mjs'\), loader preloaded\n- Ended:/);
+});
+
+test("context gate: off, absent or without a render function, the route and the report are as before", async () => {
+	for (const [block, contextGate] of [
+		[{ enabled: false, skills: ["billing-rules"] }, async () => ({ text: "Never asked." })],
+		[null, async () => ({ text: "Never asked." })],
+		[{ enabled: true, skills: ["billing-rules"] }, undefined],
+	]) {
+		const root = await gateRepo({ "f/01-a.md": gateTicket() });
+		const backend = fakeBackend([{ files: { "done.txt": "ok" } }]);
+
+		await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), contextGate, config: gateConfig(block) });
+
+		assert.deepEqual(backend.shifts[0].request.route.skills.preload, [".claude/skills/billing", "/skills/core"]);
+		assert.match(await ticketText(root, "f", "01-a.md"), /\n- Skills: billing \(preloaded\), core \(preloaded\)\n- Ended:/);
+	}
+});

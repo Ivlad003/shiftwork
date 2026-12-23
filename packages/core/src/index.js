@@ -221,7 +221,8 @@ export {
 } from "./planner.js";
 export { applyProfileContext, createMeter } from "./meter.js";
 export { classifyError, cooldownMs, DEFAULT_COOLDOWN_MS } from "./classify.js";
-export { parseSkillFrontmatter, skillCatalog } from "./skills.js";
+export { parseSkillFrontmatter, skillCatalog, skillName } from "./skills.js";
+export { applyContextGate, contextGateLines, contextGateRequest, contextGateSources, formatContextGate } from "./context-gate.js";
 export {
 	armOf,
 	buildFocus,

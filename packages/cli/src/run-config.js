@@ -47,11 +47,11 @@ export function runConfig(loaded, values, { root }) {
  * (`--no-review`, `--no-focus`, `--no-advisor`) holds in either mode.
  *
  * @param {Record<string, unknown>} values the parsed `run` flags
- * @param {{ config: Record<string, unknown>, root: string, tracker: unknown, backend: unknown, verify: unknown, workspace?: unknown, classifyTicket?: unknown, log: (entry: object) => void, runFrontier: (options: Record<string, unknown>) => Promise<object>, darkFactoryRun: (options: Record<string, unknown>) => Promise<number> }} run
+ * @param {{ config: Record<string, unknown>, root: string, tracker: unknown, backend: unknown, verify: unknown, contextGate?: unknown, workspace?: unknown, classifyTicket?: unknown, log: (entry: object) => void, runFrontier: (options: Record<string, unknown>) => Promise<object>, darkFactoryRun: (options: Record<string, unknown>) => Promise<number> }} run
  * @returns {Promise<{ exitCode: number } | { summary: object }>} the dark-factory run's exit code, or the frontier run's summary
  */
-export async function startRun(values, { config, root, tracker, backend, verify, workspace, classifyTicket, log, runFrontier, darkFactoryRun }) {
-	const shared = { root, tracker, backend, verify, config, workspace, classifyTicket };
+export async function startRun(values, { config, root, tracker, backend, verify, contextGate, workspace, classifyTicket, log, runFrontier, darkFactoryRun }) {
+	const shared = { root, tracker, backend, verify, contextGate, config, workspace, classifyTicket };
 	if (values["dark-factory"]) return { exitCode: await darkFactoryRun({ ...shared, shiftLog: log, once: values.once }) };
 	return { summary: await runFrontier({ ...shared, log, options: { once: values.once, feature: values.feature, ticket: values.ticket } }) };
 }

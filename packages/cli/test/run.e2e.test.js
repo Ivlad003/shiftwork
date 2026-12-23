@@ -283,3 +283,57 @@ test("run --ticket refuses --feature and --parallel as usage errors; --help list
 		assert.match(error?.stderr, /--ticket cannot be combined with/);
 	}
 });
+
+test("run renders a context-gate skill for the ticket and reports its parts", { timeout: 120_000 }, async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-e2e-gate-"));
+	await mkdir(join(root, ".scratch", "demo", "issues"), { recursive: true });
+	await mkdir(join(root, ".shiftwork"));
+	await mkdir(join(root, ".claude", "skills", "billing"), { recursive: true });
+	await mkdir(join(root, "src"));
+	await writeFile(join(root, "src", "pay.js"), "export const pay = 1;\n");
+	await writeFile(join(root, ".claude", "skills", "billing", "SKILL.md"), '---\nname: billing\ndescription: "Payments."\n---\nRun `node gate.mjs render billing`.\n');
+	// A stand-in for the context gate's compiler: it answers as `render --json` does and keeps what it was asked.
+	await writeFile(
+		join(root, "gate.mjs"),
+		`import { writeFileSync } from "node:fs";
+writeFileSync(process.env.GATE_ASKED, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
+const bug = process.argv.includes("type=bug");
+console.log(JSON.stringify({ text: "Money is integer cents.", included: bug ? ["money", "bugfix"] : ["money"], skipped: [{ id: "stripe", why: "no file imports stripe" }] }));
+`,
+	);
+	await writeFile(
+		join(root, ".scratch", "demo", "issues", "01-hello.md"),
+		"# 01: Hello file\n\n**What to build:** `hello.txt` beside `src/pay.js`.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Type:** bug\n**Verify:** `test -f hello.txt`\n",
+	);
+	await writeFile(
+		join(root, ".shiftwork", "shiftwork.json"),
+		JSON.stringify({
+			thinking: "off",
+			review: false,
+			defaultTier: "standard",
+			routing: { bug: { tier: "standard" } },
+			tiers: { standard: { chain: ["scripted/s1"], skills: ["billing"], preload: ["billing"] } },
+			skillGroups: { billing: ["billing"] },
+			skillSources: { billing: ".claude/skills/billing" },
+			contextGate: { enabled: true, skills: ["billing"], command: [process.execPath, "gate.mjs"] },
+			pi: { args: ["--offline", "-ns", "-ne", "-e", fixture] },
+		}),
+	);
+	const asked = join(await mkdtemp(join(tmpdir(), "sw-e2e-gate-asked-")), "asked.json");
+	const script = [{ tool: { name: "write", args: { path: "hello.txt", content: "hi\n" } } }, { text: "Wrote hello.txt." }];
+
+	const { stdout } = await promisify(execFile)(process.execPath, [bin, "run", "--dir", root], {
+		env: { ...process.env, PI_CODING_AGENT_DIR: await mkdtemp(join(tmpdir(), "sw-e2e-home-")), SHIFTWORK_SCRIPT: JSON.stringify(script), GATE_ASKED: asked },
+	});
+
+	assert.match(stdout, /✔ demo\/01 resolved/);
+	const ticket = await readFile(join(root, ".scratch", "demo", "issues", "01-hello.md"), "utf8");
+	assert.match(ticket, /### Shift 1 — pi scripted\/s1 \(off\)\n- Skills: billing \(preloaded\)\n- Context gate: billing: money, bugfix \(1 file, \d+ chars\)\n/);
+	const { argv } = JSON.parse(await readFile(asked, "utf8"));
+	assert.deepEqual(argv.slice(0, 4), ["render", "billing", "--json", "--task"]);
+	assert.match(argv[4], /hello\.txt` beside `src\/pay\.js`/);
+	assert.deepEqual(argv.slice(5, 7), ["--files", "src/pay.js"]);
+	for (const fact of ["runner=shiftwork", "type=bug", "tier=standard", "backend=pi", "attempt=1", "feature=demo"]) {
+		assert.equal(argv[argv.indexOf(fact) - 1], "--set", `the render is told ${fact}`);
+	}
+});

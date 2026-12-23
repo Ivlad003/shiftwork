@@ -172,6 +172,10 @@ _Avoid_: bundle, pack
 A skill whose full instructions go into the shift's starting context, instead of being left for the model to load itself.
 _Avoid_: inlined skill, forced skill
 
+**Context gate**:
+A command in the repo that assembles a skill's rules for one ticket, from the ticket's text, the files it touches and what the runner knows about the shift. Where a tier preloads such a skill, the runner runs the command and preloads the rules it gives.
+_Avoid_: gate (that is the verify gate), dynamic skill, rules engine
+
 **Skill catalog**:
 The configured skill groups with each skill's name and description, read by code from the `SKILL.md` frontmatter of the skill sources.
 _Avoid_: registry, skill index, manifest

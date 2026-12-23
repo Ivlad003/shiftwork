@@ -6,6 +6,7 @@ import { orderFrontier } from "./index.js";
 import { adviceCalls, adviceTrigger, advisorArm, earlierAdvice, filterAdvice, formatAdviceBlock, parseAdvice, sideCallBudget } from "./advice.js";
 import { classifyError, cooldownMs, isAuthError } from "./classify.js";
 import { DEFAULT_ADVISOR_BUDGET, DEFAULT_FOCUS_BUDGET } from "./config.js";
+import { applyContextGate, contextGateSources } from "./context-gate.js";
 import { openCooldowns } from "./cooldowns.js";
 import { buildFocus, focusArm, focusLines, focusSummary, formatFocusFile, mergeFocus, parseFocusCall, readAdrs, readFocusCache, symbolWords, validateFocusCall } from "./focus.js";
 import { applyProfileContext, createMeter } from "./meter.js";
@@ -180,13 +181,14 @@ async function chosenTicket(tracker, spec) {
 
 /**
  * Work the frontier until nothing is left (or one ticket with `once`).
- * Every dependency is injected: tracker, backend, verify, log, classify, classifyTicket, clock, cooldowns.
+ * Every dependency is injected: tracker, backend, verify, contextGate, log, classify, classifyTicket, clock, cooldowns.
  */
 export async function runFrontier({
 	root,
 	tracker,
 	backend,
 	verify,
+	contextGate,
 	config,
 	workspace,
 	log = () => {},
@@ -248,6 +250,7 @@ export async function runFrontier({
 				tracker,
 				backend,
 				verify,
+				contextGate,
 				config,
 				workspace: ws,
 				maxAttempts,
@@ -679,7 +682,7 @@ function countReopenVerdicts(text) {
 	return (text.match(/^- Verdict: reopen\b/gm) ?? []).length;
 }
 
-async function workTicket({ root, ticket, tracker, backend, verify, config, workspace, maxAttempts, log, classify, classifyTicket, clock, cooldowns, runState, slots, authBlocked = [], advicePass = { calls: 0 }, parallel = 1 }) {
+async function workTicket({ root, ticket, tracker, backend, verify, contextGate, config, workspace, maxAttempts, log, classify, classifyTicket, clock, cooldowns, runState, slots, authBlocked = [], advicePass = { calls: 0 }, parallel = 1 }) {
 	let cwd = root;
 	// Only this ticket's own section: OpenSpec tasks share one .shiftwork.md.
 	const sectionOf = (text) => ticketSection(text, ticket);
@@ -775,7 +778,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 	let preset = null;
 	const dual =
 		dualFresh
-			? await runDualShifts({ root, ticket, tracker, backend, verify, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, classification, classificationNote, ticketUsage, shiftNumber, attempt, maxAttempts, candidates: dualCandidates, focus })
+			? await runDualShifts({ root, ticket, tracker, backend, verify, contextGate, config, workspace, log, classify, clock, cooldowns, runState, slots, authBlocked, classification, classificationNote, ticketUsage, shiftNumber, attempt, maxAttempts, candidates: dualCandidates, focus })
 			: { kind: "skip" };
 	shiftNumber += dual.shifts ?? 0;
 	if (dual.kind === "stop") {
@@ -840,6 +843,8 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 		let shift;
 		// The pending advice this shift's prompt carried, for its report's `- Advice: shown` line.
 		let shownAdvice = null;
+		// This shift's `- Context gate:` report lines; none when nothing was rendered for it.
+		let gateReport = [];
 		// A plan or research ticket writes tracker files under .scratch/, which the worktree's diff
 		// stat leaves out: measured by it, every turn of such a shift would count as a stall.
 		const getDiffStat = workspace && !trackerOnly(ticket) ? () => workspace.diffStat(ticket) : undefined;
@@ -902,6 +907,10 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			// Focus lines are filtered by this shift's route: a handoff can change the tier.
 			const prompt = buildShiftPrompt(ticket, { root, attempt, absolute: cwd !== root, reopenedByReview, frozen: frozenOf(config, ticket), catalog, ...focusPrompt(focus, route, root), ...(shownAdvice ? { advice: shownAdvice } : {}) });
 			const softLimitPct = config.softLimitPct ?? 80;
+			// Context gate: the preloaded skills it renders are assembled for this ticket, in this
+			// shift's working tree; `route` itself stays as planned, for reports and handoffs.
+			const gated = await gateRoute({ root, cwd, ticket, tracker, config, route, attempt, workspace, focus, render: contextGate, log });
+			gateReport = gated.lines;
 			const publish = await publishShift(runState ?? noRunState(), { ticket, attempt, shift: shiftNumber, route });
 			try {
 				shift = await runShift(
@@ -909,7 +918,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 					{
 						root,
 						cwd,
-						route,
+						route: gated.route,
 						prompt,
 						systemPrompt: config.workerPrompt ?? WORKER_PROMPT,
 						softLimitPct,
@@ -969,7 +978,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 						decision: { action: "stop", reason: "STOP file" },
 						classificationNote,
 						ticketUsage,
-						extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)],
+						extra: [...skillsLines(route), ...gateReport, ...focusReport, ...adviceReportLines(shownAdvice)],
 					}),
 					...notes,
 				].join("\n"),
@@ -991,7 +1000,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 				await tracker.addBlocker(ticket, research.number);
 				const notes = workspace ? [`- Branch kept: ${(await workspace.keep(ticket)).branch}`] : [];
 				const decision = { action: "needs-research", reason: `${reason} → ${ticket.feature}/${research.number}` };
-				await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
+				await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision, classificationNote, ticketUsage, extra: [...skillsLines(route), ...gateReport, ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
 				await tracker.setStatus(ticket, READY);
 				return { action: "needs-research", reason, research };
 			}
@@ -1005,7 +1014,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 			await tracker.appendComment(
 				ticket,
 				[
-					shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision: { action: "retry", reason: "auth error" }, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }),
+					shiftReport({ number: shiftNumber, route, shift, verifyResult: null, decision: { action: "retry", reason: "auth error" }, classificationNote, ticketUsage, extra: [...skillsLines(route), ...gateReport, ...focusReport, ...adviceReportLines(shownAdvice)] }),
 					`- Auth error: ${route.provider} — ${shift.error}; its models are skipped for this run, continuing without counting an attempt`,
 				].join("\n"),
 			);
@@ -1055,7 +1064,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 						decision: capped ? { action: NEEDS_INFO, reason } : { action: "retry", reason: `provider ${limit.kind} limit` },
 						classificationNote,
 						ticketUsage,
-						extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)],
+						extra: [...skillsLines(route), ...gateReport, ...focusReport, ...adviceReportLines(shownAdvice)],
 					}),
 					...notes,
 				].join("\n"),
@@ -1194,7 +1203,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, config, work
 		const reported = beforeLand && decision.action === "resolve" ? { ...decision, reviewNext: true } : decision;
 		// A dual round's shifts are reported already (candidates, merge, the `### Dual` block): only its notes follow.
 		if (!fromDual) {
-			await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult, decision: reported, classificationNote, ticketUsage, extra: [...skillsLines(route), ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
+			await tracker.appendComment(ticket, [shiftReport({ number: shiftNumber, route, shift, verifyResult, decision: reported, classificationNote, ticketUsage, extra: [...skillsLines(route), ...gateReport, ...focusReport, ...adviceReportLines(shownAdvice)] }), ...notes].join("\n"));
 			shiftNumber++;
 		} else if (notes.length) await tracker.appendComment(ticket, notes.join("\n"));
 
@@ -1500,7 +1509,7 @@ async function runDualShifts(ctx) {
 				decision: { action: "dual", reason: `dual candidate ${r.label} on ${r.branch}${r.verifyResult?.ok && !r.changed ? " (gate passed with nothing changed)" : ""}` },
 				classificationNote: ctx.classificationNote,
 				ticketUsage,
-				extra: [...skillsLines(r.route), ...focusReportLines(ctx.focus)],
+				extra: [...skillsLines(r.route), ...(r.gateLines ?? []), ...focusReportLines(ctx.focus)],
 			}),
 		);
 	}
@@ -1686,20 +1695,24 @@ async function runDualCandidate(ctx) {
 	const { root, ticket, candidate, label, route, workspace, attempt } = ctx;
 	const { cwd, branch } = await workspace.prepare(candidate);
 	const branchName = branch ?? `${candidate.feature}-${candidate.number}-${candidate.suffix}`;
+	// Each candidate's context-gate skills are rendered for its own route and worktree.
+	const gated = await gateRoute({ root, cwd, ticket, tracker: ctx.tracker, config: ctx.config, route, attempt, workspace, branchOf: candidate, focus: ctx.focus, dual: label, render: ctx.contextGate, log: ctx.log });
+	const gateLines = gated.lines;
 	const { shift } = await runDualShift({
 		...ctx,
+		route: gated.route,
 		cwd,
 		// The claim's focus, the same for both candidates, filtered by each candidate's route.
 		prompt: buildShiftPrompt(ticket, { root, attempt, absolute: true, dual: label, frozen: frozenOf(ctx.config, ticket), ...focusPrompt(ctx.focus, route, root) }),
 		getDiffStat: () => workspace.diffStat(candidate),
 		logAs: label,
 	});
-	if (!shift) return { label, route, branch: branchName, candidate, shift: null, stopped: true, passed: false };
+	if (!shift) return { label, route, branch: branchName, candidate, shift: null, stopped: true, passed: false, gateLines };
 	const stopped = shift.handoff?.kind === "stop";
 	const verifyResult = !stopped && shift.needsInfo === null ? await ctx.verify(ticket.verify, cwd) : null;
 	const changed = typeof workspace.hasChanges === "function" ? await workspace.hasChanges(candidate) : true;
 	if (typeof workspace.commit === "function") await workspace.commit(candidate);
-	return { label, route, branch: branchName, candidate, cwd, shift, verifyResult, changed, stopped, passed: Boolean(verifyResult?.ok) && changed };
+	return { label, route, branch: branchName, candidate, cwd, shift, verifyResult, changed, stopped, passed: Boolean(verifyResult?.ok) && changed, gateLines };
 }
 
 /** One shift of the dual phase on `route`: its provider slot (waited for), no handoffs (its
@@ -2966,6 +2979,43 @@ function skillsLines(route) {
 	return [`- Skills: ${groups.length ? groups.join(", ") : "none"}`];
 }
 
+/** A ticket's head: the text above its Comments, as its tracker gives it (else read from its file). */
+async function ticketHeadOf(tracker, ticket) {
+	return typeof tracker.ticketHead === "function" ? await tracker.ticketHead(ticket) : splitComments(await readFile(ticket.path, "utf8")).head;
+}
+
+/**
+ * A shift's route with its context-gate skills rendered for the ticket (`applyContextGate`), and
+ * the shift's `- Context gate:` report lines. The render is asked about the files the branch has
+ * changed so far (`branchOf`: the ticket, or a dual candidate), the paths the ticket names and
+ * the claim's focus pointers. Nothing is read when no context-gate skill is preloaded on this
+ * route. Fails open: whatever goes wrong, the shift starts on the route as planned.
+ */
+async function gateRoute({ root, cwd, ticket, tracker, config, route, attempt, workspace, branchOf = ticket, focus, dual, render, log }) {
+	if (typeof render !== "function" || contextGateSources(config, route).length === 0) return { route, lines: [] };
+	try {
+		const head = await ticketHeadOf(tracker, ticket).catch(() => "");
+		const changed = typeof workspace?.changedFiles === "function" ? await workspace.changedFiles(branchOf).catch(() => []) : [];
+		return await applyContextGate({
+			root,
+			cwd,
+			ticket,
+			head,
+			config,
+			route,
+			attempt,
+			changed,
+			// Only a focus the shift is shown: a shadow or control arm's pointers must not reach its context.
+			focus: focus?.arm?.arm === "on" ? (focus.focus ?? null) : null,
+			dual,
+			render,
+			log: (event) => log({ ticket, attempt, ...(dual ? { dual } : {}), event }),
+		});
+	} catch (error) {
+		return { route, lines: [`- Context gate: failed (${failureReason(error, root)}), loaders preloaded`] };
+	}
+}
+
 /**
  * A claim's focus (design §3.1-3.5, §3.10-3.12), built once per `workTicket` call by code, before
  * the dual round and before `workspace.prepare`, from the root checkout. Nothing is written here:
@@ -2987,7 +3037,7 @@ async function claimFocus({ root, ticket, tracker, config, classification, catal
 	if (arm.arm === "off") return null;
 	const ignored = arm.ignored !== undefined ? ` · ticket value "${arm.ignored}" ignored` : "";
 	try {
-		const head = typeof tracker.ticketHead === "function" ? await tracker.ticketHead(ticket) : splitComments(await readFile(ticket.path, "utf8")).head;
+		const head = await ticketHeadOf(tracker, ticket);
 		// Blockers in the same feature; `buildFocus` points only at resolved ones.
 		const blockers = ticket.blockedBy?.length ? (await tracker.list()).filter((t) => t.feature === ticket.feature && ticket.blockedBy.includes(t.number)) : [];
 		const symbolFiles = await grepSymbolFiles(workspace, head);

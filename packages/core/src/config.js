@@ -135,6 +135,8 @@ export function validateConfig(input) {
 	if (config.focus !== undefined) config.focus = checkFocus(config.focus, "focus", tiers);
 	// The same for the advisor: absent means off, and DEFAULTS never fills it in.
 	if (config.advisor !== undefined) config.advisor = checkAdvisor(config.advisor, "advisor", tiers);
+	// And for the context gate: absent means off.
+	if (config.contextGate !== undefined) config.contextGate = checkContextGate(config.contextGate, "contextGate", skillSources);
 	config.github = checkGitHub(config.github, "github", tiers);
 	// `github.planTier` routes plan tickets unless the config already routes `plan`.
 	// Done here, not in the importer, so every validated config carries it before a runner sees it.
@@ -509,6 +511,50 @@ function checkFocus(value, path, tiers = {}) {
 	else delete out.budget;
 	out.skipTypes = [...out.skipTypes];
 	out.features = [...out.features];
+	return out;
+}
+
+const CONTEXT_GATE_FIELDS = ["enabled", "command", "skills", "timeoutSec", "maxChars"];
+
+/** The `contextGate` block's defaults. A fresh object each time: its arrays are never shared between configs. */
+function contextGateDefaults() {
+	return { enabled: false, command: ["node", "gate.mjs"], skills: [], timeoutSec: 20, maxChars: 20000 };
+}
+
+/**
+ * `contextGate` (docs/guide.md, "Rules assembled per ticket"): the preloaded skills whose rules
+ * the runner assembles for each ticket by running a command, instead of pasting a file. Absent
+ * stays absent (off). Strict fields, every one filled with its default, so validating a validated
+ * config gives the same block.
+ *
+ * - `command`: the program and its first arguments, run in the shift's working tree without a
+ *   shell; a string is split on spaces.
+ * - `skills`: skill source names (keys of `skillSources`); at least one while `enabled`.
+ * - `timeoutSec`: how long one render may take. `maxChars`: the longest text one render may add
+ *   to a shift's preloaded context.
+ */
+function checkContextGate(value, path, skillSources = {}) {
+	if (!isPlainObject(value)) fail(path, "must be an object");
+	for (const key of Object.keys(value)) {
+		if (!CONTEXT_GATE_FIELDS.includes(key)) fail(`${path}.${key}`, `unknown contextGate field; expected one of ${CONTEXT_GATE_FIELDS.join(", ")}`);
+	}
+	const out = { ...contextGateDefaults(), ...stripUndefined(value) };
+	if (typeof out.enabled !== "boolean") fail(`${path}.enabled`, "must be true or false");
+	if (typeof out.command === "string") out.command = out.command.split(/\s+/).filter(Boolean);
+	if (!(Array.isArray(out.command) && out.command.length > 0 && out.command.every((part) => typeof part === "string" && part.length > 0))) {
+		fail(`${path}.command`, 'must be a command, as a string or an array of strings (default "node gate.mjs")');
+	}
+	if (!(Array.isArray(out.skills) && out.skills.every((name) => typeof name === "string" && name.length > 0))) {
+		fail(`${path}.skills`, "must be an array of skill source names");
+	}
+	for (const name of out.skills) {
+		if (!skillSources[name]) fail(`${path}.skills`, `unknown skill source "${name}"`);
+	}
+	if (out.enabled && out.skills.length === 0) fail(`${path}.skills`, "name at least one skill source for the context gate to render");
+	if (typeof out.timeoutSec !== "number" || !Number.isFinite(out.timeoutSec) || out.timeoutSec <= 0) fail(`${path}.timeoutSec`, "must be a positive number of seconds");
+	if (!Number.isInteger(out.maxChars) || out.maxChars <= 0) fail(`${path}.maxChars`, "must be a positive integer");
+	out.command = [...out.command];
+	out.skills = [...new Set(out.skills)];
 	return out;
 }
 

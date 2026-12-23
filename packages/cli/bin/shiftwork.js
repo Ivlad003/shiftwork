@@ -505,6 +505,7 @@ async function run(argv) {
 	const { createBackend } = await import("../src/backend-registry.js");
 	const { createJevClassifier } = await import("../src/jev.js");
 	const { createVerify, killRunningVerify } = await import("../src/verify.js");
+	const { renderContextGate } = await import("../src/context-gate.js");
 	const { installSignalStop, trackShifts } = await import("../src/signal-stop.js");
 	const backend = trackShifts(createBackend({ pi: config.pi, claude: config.claude, codex: config.codex, opencode: config.opencode, grok: config.grok, cursor: config.cursor }));
 	const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -524,6 +525,7 @@ async function run(argv) {
 			tracker: await openRepoTracker(root, config),
 			backend,
 			verify: createVerify(config),
+			contextGate: renderContextGate,
 			workspace,
 			classifyTicket,
 			log: await shiftLogger(root),

@@ -138,6 +138,81 @@ export declare function skillCatalog(config: Record<string, unknown>, root?: str
  * block values; `{}` without a frontmatter block.
  */
 export declare function parseSkillFrontmatter(text: string): Record<string, string>;
+/** The name a skill gives itself: its `SKILL.md` frontmatter `name`, else its directory's name. `target` is a skill file or directory. */
+export declare function skillName(target: string): Promise<string>;
+
+/** What the runner asks a context-gate render: the ticket as the task, the files the work is known to touch, and the facts only the runner knows. */
+export interface ContextGateRequest {
+	/** The ticket's title and head, without its field lines; at most 4000 characters. */
+	task: string;
+	/** Root-relative, at most 40: the branch's changed files, the paths the ticket names, the focus pointers that are code. */
+	files: string[];
+	/** `runner`, `type`, `tier`, `backend`, `provider`, `model`, `attempt`, `feature`, and `dual` for a dual-shift candidate. */
+	facts: Record<string, string>;
+}
+/** A render's answer: the rules, and which parts they are made of. `error` with a text: the gate's own fallback, its whole rule set. */
+export interface ContextGateResult {
+	text: string;
+	included?: string[];
+	skipped?: { id: string; why?: string }[];
+	error?: string;
+}
+/** The render function `runFrontier` is given as `contextGate` (the CLI's runs `contextGate.command`); it throws when it fails. */
+export type ContextGateRender = (
+	request: ContextGateRequest & { skill: string; cwd: string; command: string[]; timeoutMs: number },
+) => Promise<ContextGateResult>;
+/** One skill's render as a shift reports it. */
+export interface ContextGateOutcome {
+	source?: string;
+	skill: string;
+	ok: boolean;
+	included?: string[];
+	files?: number;
+	chars?: number;
+	error?: string;
+}
+/** The context-gate skills among a route's preloaded skills, in config order; none with the block off. */
+export declare function contextGateSources(config: Record<string, unknown>, route: { skills?: { preload?: string[] } } | undefined): { source: string; path: string }[];
+export declare function contextGateRequest(options: {
+	ticket: { feature?: string; number?: string; title?: string };
+	head?: string;
+	root: string;
+	route?: Record<string, unknown>;
+	attempt?: number;
+	changed?: string[];
+	focus?: { pointers?: { kind: string; path: string }[] } | null;
+	dual?: string;
+}): ContextGateRequest;
+/** A render's rules as a shift's preloaded text: what they were assembled from, the rules, and the command for files outside that list. */
+export declare function formatContextGate(options: {
+	skill: string;
+	ticket: { feature?: string; number?: string };
+	result: ContextGateResult;
+	files: string[];
+	command: string[];
+	/** The runner's facts, repeated as `--set` in the command for other files. */
+	facts?: Record<string, string>;
+}): string;
+/** The `- Context gate:` report line of a shift's renders; none when nothing was rendered. */
+export declare function contextGateLines(outcomes: ContextGateOutcome[]): string[];
+/**
+ * A shift's route with its context-gate skills rendered for the ticket: each rendered file takes
+ * its loader's place among the route's preloaded paths. Fails open per skill, and never throws.
+ */
+export declare function applyContextGate<R extends { skills?: { preload?: string[] } }>(options: {
+	root: string;
+	cwd?: string;
+	ticket: { feature?: string; number?: string; title?: string };
+	head?: string;
+	config: Record<string, unknown>;
+	route: R;
+	attempt?: number;
+	changed?: string[];
+	focus?: { pointers?: { kind: string; path: string }[] } | null;
+	dual?: string;
+	render?: ContextGateRender;
+	log?: (event: Record<string, unknown>) => void;
+}): Promise<{ route: R; lines: string[] }>;
 
 /** One skill group focus points a ticket at: from its `**Skills:**` line, matched by code, or picked by a focus call. */
 export interface FocusSkill {
@@ -627,6 +702,23 @@ export interface AdvisorConfig {
 	reason?: string;
 }
 
+/**
+ * `contextGate`: the preloaded skills whose rules the runner assembles for each ticket by running
+ * a command; absent stays absent (off).
+ */
+export interface ContextGateConfig {
+	/** Off unless true. */
+	enabled: boolean;
+	/** The program and its first arguments, run in the shift's working tree without a shell (default `["node", "gate.mjs"]`). */
+	command: string[];
+	/** Skill source names (keys of `skillSources`) the runner renders where a tier preloads them. */
+	skills: string[];
+	/** Seconds one render may take (default 20). */
+	timeoutSec: number;
+	/** The longest text one render may add to a shift's preloaded context (default 20000). */
+	maxChars: number;
+}
+
 /** The validated `.shiftwork/shiftwork.json`: the knobs typed where the runner reads them; the rest stays `Record<string, unknown>`. */
 export interface ShiftworkConfig extends Record<string, unknown> {
 	/** Rebase-and-reverify rounds a landing takes while a parallel landing keeps moving the target (default 5). */
@@ -639,6 +731,8 @@ export interface ShiftworkConfig extends Record<string, unknown> {
 	focus?: FocusConfig;
 	/** The advisor; absent when the config has no `advisor` block. */
 	advisor?: AdvisorConfig;
+	/** The context gate; absent when the config has no `contextGate` block. */
+	contextGate?: ContextGateConfig;
 	/** `.shiftwork/shiftwork-advisor.md`, which `shiftwork run` reads: appended to `ADVISOR_PROMPT` in every advisor call's system prompt, never a replacement, and in no other shift's. */
 	advisorInstructions?: string;
 	/** `.shiftwork/shiftwork-focus.md`, which `shiftwork run` reads: appended to `FOCUS_CALL_PROMPT` in every focus call's system prompt, never a replacement, and in no other shift's. Part of the focus call's cache key. */
@@ -1028,6 +1122,8 @@ export declare function runFrontier(options: {
 	tracker: Tracker;
 	backend: unknown;
 	verify?: unknown;
+	/** Renders a context-gate skill for a ticket; without it `contextGate` does nothing. */
+	contextGate?: ContextGateRender;
 	config: Record<string, unknown>;
 	workspace?: unknown;
 	log?: (...args: unknown[]) => void;
