@@ -2238,7 +2238,7 @@ test("a stopped before-land review is resumed in its worktree at the start of th
 	assert.match(backend.shifts[0].request.prompt, /- Branch: .*`git diff main\.\.\.HEAD`/);
 	assert.match(backend.shifts[0].request.prompt, /This is a resumed review: the ticket's earlier review never finished/);
 	assert.doesNotMatch(backend.shifts[0].request.prompt, /- Landed:/);
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["discardAfterReview", "01"], ["land", "01"]], "the resumed review reuses the worktree; what it left is discarded; the accepted branch lands");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["head", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["land", "01"]], "the resumed review reuses the worktree; the branch is put back at the reviewed commit and what the review left is discarded, before the gate and after it; the accepted branch lands");
 	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
 	const text = await ticketText(root, "f", "01-a.md");
 	assert.match(text, /\*\*Status:\*\* resolved/);
@@ -2248,6 +2248,60 @@ test("a stopped before-land review is resumed in its worktree at the start of th
 	const again = ticketScriptBackend({});
 	await runFrontier({ root, tracker: openTracker(root), backend: again, verify: passingVerify, config: reviewConfig(), workspace });
 	assert.equal(again.shifts.length, 0);
+});
+
+/** A verify gate that fails wherever it runs. */
+const failingVerify = async (commands) => ({ ok: false, results: commands.map((cmd) => ({ cmd, code: 8, outputTail: "boom" })) });
+
+test("a resumed before-land review that accepts over a red gate lands nothing: the branch is kept for a human", async () => {
+	const root = await makeRepo({ "f/01-a.md": owedBeforeLandTicket() });
+	const backend = ticketScriptBackend({ "f/01": [{ text: reviewMarker("accept", "the branch is fine") }] });
+	const workspace = fakeWorkspace();
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: failingVerify, config: reviewConfig(), workspace });
+
+	assert.deepEqual(workedIds(backend), ["f/01"]);
+	assert.equal(workspace.calls.some(([name]) => name === "land"), false, "land is never called");
+	assert.deepEqual(workspace.calls.at(-1), ["keep", "01"]);
+	assert.deepEqual(summary.resolved, []);
+	assert.deepEqual(summary.needsInfo.map((t) => t.reason), ["verify gate failed after the review at `done.txt` (exit 8)"]);
+	const text = await ticketText(root, "f", "01-a.md");
+	assert.match(text, /\*\*Status:\*\* needs-info/);
+	assert.match(text, /- Verdict: accept — the branch is fine[\s\S]*- Verify: failed at `done\.txt` \(exit 8\)/);
+	assert.match(text, /- Not landed: verify gate failed after the review at `done\.txt` \(exit 8\)\n- Branch kept: shiftwork\/f-01/);
+	assert.doesNotMatch(text, /- Landed:/);
+});
+
+test("a before-land review whose reviewer moved the branch: it is put back at the reviewed commit, said so in the notes, then lands", async () => {
+	const root = await makeRepo({ "f/01-a.md": ticket("01", "A", { extra: "**Type:** code\n**Verify:** `done.txt`" }) });
+	const backend = fakeBackend([{ files: { "done.txt": "ok" } }, { text: reviewMarker("accept", "fine") }]);
+	// The first rewind, before the gate, finds the branch moved; the one after the gate does not.
+	let rewinds = 0;
+	const workspace = fakeWorkspace({ moved: () => ++rewinds === 1, discarded: ["src/reviewer-edit.js"] });
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), workspace });
+
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
+	const text = await ticketText(root, "f", "01-a.md");
+	assert.match(text, /- Review moved the branch: put back at the reviewed commit abc1234\n- Discarded after review: src\/reviewer-edit\.js\n- Landed: merged/);
+	assert.equal(text.match(/- Discarded after review:/g).length, 1, "the same path, dropped before the gate and after it, is noted once");
+});
+
+test("a before-land review whose branch cannot be put back at the reviewed commit lands nothing", async () => {
+	const root = await makeRepo({ "f/01-a.md": ticket("01", "A", { extra: "**Type:** code\n**Verify:** `done.txt`" }) });
+	const backend = fakeBackend([{ files: { "done.txt": "ok" } }, { text: reviewMarker("accept", "fine") }]);
+	const workspace = fakeWorkspace({
+		moved: () => {
+			throw new Error("no worktree at /tmp/x");
+		},
+	});
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), workspace });
+
+	assert.deepEqual(summary.resolved, []);
+	assert.equal(workspace.calls.some(([name]) => name === "land"), false, "land is never called");
+	assert.deepEqual(summary.needsInfo.map((t) => t.reason), ["could not put the branch back at the reviewed commit: no worktree at /tmp/x; the branch is kept"]);
+	assert.match(await ticketText(root, "f", "01-a.md"), /- Not landed: could not put the branch back at the reviewed commit: no worktree at \/tmp\/x\n- Branch kept: shiftwork\/f-01/);
 });
 
 test("a resumed before-land review that reopens puts the ticket back on the frontier; the same run fixes it forward", async () => {
@@ -2265,7 +2319,7 @@ test("a resumed before-land review that reopens puts the ticket back on the fron
 	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), workspace });
 
 	assert.deepEqual(workedIds(backend), ["f/01", "f/01", "f/01"], "the resumed review, then the fix-forward shift and its own review");
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["prepare", "01"], ["commit", "01"], ["discardAfterReview", "01"], ["land", "01"]], "nothing lands on the reopen; the fix-forward work lands");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["head", "01"], ["prepare", "01"], ["commit", "01"], ["head", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["land", "01"]], "nothing lands on the reopen; the fix-forward work lands");
 	assert.deepEqual(summary.reopened.map((t) => t.number), ["01"]);
 	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
 	const text = await ticketText(root, "f", "01-a.md");
@@ -2341,7 +2395,7 @@ test("a resumed before-land review with no verdict twice goes to needs-info: not
 	assert.deepEqual(summary.needsInfo.map((t) => t.number), ["01"]);
 	assert.equal(summary.needsInfo[0].reason, "review gave no verdict twice; review it by hand");
 	assert.equal(backend.shifts.length, 2, "the retry, but no worker shift");
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["keep", "01"]], "the worktree is reused; nothing lands, the branch is kept");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["head", "01"], ["keep", "01"]], "the worktree is reused; nothing lands, the branch is kept");
 	const text = await ticketText(root, "f", "01-a.md");
 	assert.match(text, /\*\*Status:\*\* needs-info/);
 	assert.match(text, /- Verdict: none — review gave no verdict twice; review it by hand/);
@@ -2364,7 +2418,7 @@ test("the second reopen of a resumed before-land review (maxRounds) goes to need
 	assert.deepEqual(summary.needsInfo.map((t) => t.number), ["01"]);
 	assert.equal(summary.needsInfo[0].reason, "review rejected it 2 times; branch shiftwork/f-01 kept");
 	assert.equal(backend.shifts.length, 1, "no worker shift on the rejected branch");
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["keep", "01"]], "nothing lands; the branch is kept for a human");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["head", "01"], ["keep", "01"]], "nothing lands; the branch is kept for a human");
 	const text = await ticketText(root, "f", "01-a.md");
 	assert.match(text, /\*\*Status:\*\* needs-info/);
 	assert.match(text, /- Review rejected it 2 times; branch shiftwork\/f-01 kept/);
@@ -2532,7 +2586,7 @@ test("with no review.when (before-land), the review runs on the branch in the wo
 	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), workspace });
 
 	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"], ["discardAfterReview", "01"], ["land", "01"]], "committed before the review, discarded what it left, landed once after it accepted");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"], ["head", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["land", "01"]], "committed before the review; put back at that commit and cleaned before the gate and after it; landed once after it accepted");
 	assert.equal(shiftsAtCommit, 1, "the commit comes after the worker shift and before the review shift");
 	assert.equal(backend.shifts.length, 2);
 	assert.equal(backend.shifts[0].request.cwd, workspace.cwd, "the worker shift runs in the worktree");
@@ -2611,7 +2665,7 @@ test("a before-land landing whose target moved discards what the re-verify left,
 	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
 	assert.deepEqual(
 		workspace.calls,
-		[["prepare", "01"], ["commit", "01"], ["discardAfterReview", "01"], ["land", "01"], ["discardAfterReview", "01"], ["land", "01"]],
+		[["prepare", "01"], ["commit", "01"], ["head", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["land", "01"], ["discardAfterReview", "01"], ["land", "01"]],
 		"the discard runs again after the re-verify, before the second land",
 	);
 	const text = await ticketText(root, "f", "01-a.md");
@@ -2680,7 +2734,7 @@ test("a before-land reopen lands nothing: the next shift continues on the same b
 	});
 
 	assert.deepEqual(first.reopened.map((t) => t.number), ["01"]);
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"]], "committed for the review, but land is never called on a reopen");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"], ["head", "01"]], "committed for the review, but land is never called on a reopen");
 	const text1 = await ticketText(root, "f", "01-a.md");
 	assert.match(text1, /\*\*Status:\*\* ready-for-agent/);
 	assert.match(text1, /### Review[\s\S]*- Verdict: reopen — the helper hides the branch check/);
@@ -2693,7 +2747,7 @@ test("a before-land reopen lands nothing: the next shift continues on the same b
 	]);
 	const second = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), workspace });
 
-	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"], ["prepare", "01"], ["commit", "01"], ["discardAfterReview", "01"], ["land", "01"]], "the second run reuses the ticket's worktree, commits for its review, discards what it left, then lands it");
+	assert.deepEqual(workspace.calls, [["prepare", "01"], ["commit", "01"], ["head", "01"], ["prepare", "01"], ["commit", "01"], ["head", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["rewind", "01", "abc1234def5678"], ["discardAfterReview", "01"], ["land", "01"]], "the second run reuses the ticket's worktree, commits for its review, discards what it left, then lands it");
 	assert.equal(backend.shifts[0].request.cwd, workspace.cwd, "the next shift runs in the kept worktree");
 	assert.equal(backend.shifts[1].request.cwd, workspace.cwd, "the second review runs in the kept worktree too");
 	assert.match(backend.shifts[0].request.prompt, /- The last review of this work ended in reopen/);

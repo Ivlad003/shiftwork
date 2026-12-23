@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { frontier, loadConfig, loadTickets, openRunState, skillsForModel, workerLabel, type RunState, type RunStateWorker } from "../core/index.js";
+import { detectTracker, loadConfig, loadTrackerConfig, openRepoTracker, openRunState, skillsForModel, workerLabel, type RunState, type RunStateWorker } from "../core/index.js";
 
 const WIDGET = "shiftwork";
 const POLL_MS = 1000;
@@ -107,16 +107,25 @@ async function applyTierSkills(
 	);
 }
 
-/** `/shift` and `/shift status`: the frontier, plus what the runner is doing now. */
+/**
+ * `/shift` and `/shift status`: the frontier, plus what the runner is doing now. The tickets and
+ * the frontier are the runner's own: the tracker `shiftwork run` opens (`.scratch/`, or OpenSpec
+ * when the config says so or only `openspec/changes/` is there), a claimed ticket whose runner is
+ * gone counted as ready, in the order the runner takes them.
+ */
 async function showFrontier(ctx: ExtensionContext) {
-	const tickets = await loadTickets(ctx.cwd);
+	// A config that does not load (no model yet, a bad field) is the run's to report: its `tracker` choice is still read.
+	const config: Record<string, unknown> = { ...(await loadTrackerConfig(ctx.cwd, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"))) };
+	const tracker = await openRepoTracker(ctx.cwd, config);
+	const tickets = await tracker.list();
 	const state = await openRunState(ctx.cwd).read();
 	const runner = state?.live ? `\nRunner: pid ${state.pid} · ${describeRun(state)}` : "";
 	if (tickets.length === 0) {
-		ctx.ui.notify(`Shiftwork: no tickets in .scratch/<feature>/issues/*.md${runner}`, "info");
+		const where = (await detectTracker(ctx.cwd, config)) === "openspec" ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md";
+		ctx.ui.notify(`Shiftwork: no tickets in ${where}${runner}`, "info");
 		return;
 	}
-	const ready = frontier(tickets);
+	const ready = await tracker.frontier();
 	const lines = ready.map((t) => `→ ${t.feature}/${t.number} ${t.title ?? ""}`);
 	ctx.ui.notify(`Shiftwork: ${ready.length} ready of ${tickets.length}\n${lines.join("\n")}${runner}`, "info");
 }
@@ -170,6 +179,7 @@ async function startRunnerOnce(ctx: ExtensionContext, args: string[], watch: (ct
 	// Another process may have started one meanwhile: look again last thing before the spawn.
 	if (await live()) return;
 	const log = openSync(logFile, "a");
+	const since = new Date().toISOString();
 	let child: ReturnType<typeof spawn>;
 	try {
 		child = spawn(process.execPath, [cli, "run", ...args], {
@@ -183,17 +193,22 @@ async function startRunnerOnce(ctx: ExtensionContext, args: string[], watch: (ct
 	}
 	child.unref();
 
-	// Claim the state right away so the widget is live before the runner's own first write.
-	await runState.update({
-		pid: child.pid,
-		running: true,
-		startedAt: new Date().toISOString(),
-		finishedAt: null,
-		stoppedReason: null,
-		workers: [],
-		summary: { resolved: 0, needsInfo: 0 },
-		logFile,
-	});
+	// Claim the state right away so the widget is live before the runner's own first write. A
+	// runner that wrote first keeps its entry (its workers would be wiped by this one): `announce`
+	// then adds only the log file.
+	await runState.announce(
+		{
+			pid: child.pid!,
+			running: true,
+			startedAt: new Date().toISOString(),
+			finishedAt: null,
+			stoppedReason: null,
+			workers: [],
+			summary: { resolved: 0, needsInfo: 0 },
+			logFile,
+		},
+		{ since },
+	);
 	watch(ctx);
 	ctx.ui.notify(`Shiftwork: runner started (pid ${child.pid}) · logs: ${logFile}`, "info");
 }

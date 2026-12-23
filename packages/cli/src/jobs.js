@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { CLAIMED, loadTickets, openTracker, parseTicket, RESOLVED, shiftworkPath, withLock } from "./core/index.js";
+import { CLAIMED, isAlive, loadTickets, openTracker, parseTicket, RESOLVED, shiftworkPath, withLock } from "./core/index.js";
 
 import { installSignalStop, registerChild } from "./signal-stop.js";
 
@@ -11,6 +11,9 @@ import { installSignalStop, registerChild } from "./signal-stop.js";
  * `shiftwork jobs`: deterministic (non-LLM) batch and scheduled scripts with resumable
  * per-item state. Jobs live in `.shiftwork/jobs.json`, item state in
  * `.shiftwork/jobs-state.json`, item logs in `logs/jobs/<name>/<stem>.log`.
+ * An item's record there is `{ status: "running" | "done" | "failed", attempts, startedAt, log }`,
+ * plus `owner: { pid }` while running (the process that took it), `finishedAt` and `code` once
+ * it ended, and `ticket` when a failure ticket was written for it.
  */
 
 export const JOBS_FILE = "jobs.json";
@@ -352,6 +355,41 @@ function jobState(state, name) {
 	return state.jobs[name];
 }
 
+/**
+ * The items this process is running right now, by `itemId`. A record that names this pid as its
+ * owner is live only while its item is in here: a pid alone proves nothing of an earlier process
+ * that had the same one (a container starts every run as the same pid).
+ */
+const runningHere = new Set();
+
+function itemId(root, job, key) {
+	return `${statePath(root)}\n${job.name}\n${key}`;
+}
+
+/**
+ * The pid of the live process that is running the item `record` is of, or null. A `running`
+ * record names its owner (`owner: { pid }`, written under the `jobs` lock when the item is taken).
+ * A live owner has the item: no other run starts it. An owner that is gone left an attempt cut
+ * short, and so did an earlier version, whose `running` records name no owner: the item is
+ * pending again. Liveness is judged as for the locks and the run state: by pid, on this machine.
+ */
+function liveOwner(root, job, key, record) {
+	const pid = record?.status === "running" ? record.owner?.pid : null;
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (pid === process.pid) return runningHere.has(itemId(root, job, key)) ? pid : null;
+	return isAlive(pid) ? pid : null;
+}
+
+/** The attempts of an item that count against `retries` when it is queued again. */
+function attemptsUsed(job, record) {
+	// A done item is queued only when its output is gone: that is a new run of it.
+	if (!record || record.status === "done") return 0;
+	// A record still "running" is an attempt that was cut short (the runner was killed
+	// mid-item): that attempt is redone, not counted.
+	if (record.status === "running") return Math.min(record.attempts ?? 1, job.retries + 1) - 1;
+	return record.attempts ?? 0;
+}
+
 // ---------- items ----------
 
 /** The items of a job: its sorted input files, or one `_` item. Each `{ key, input, output, command, log }`. */
@@ -368,22 +406,33 @@ export async function jobItems(root, job) {
  * records of the item's last run wins over what is on disk: a run that failed, or was cut short,
  * may have left half an output file, and that file is not a finished item. An output with no
  * record of a run behind it (made by hand, or before the state was kept) counts as done.
+ * A finished item whose declared `output` is gone is not done: it is pending, and runs again.
+ * With no `output` the record is all there is to go by, and it stands until `--item` or `--force`.
+ * A `running` record reads as pending here; whether its owner is still at it is `liveOwner`'s to say.
  */
 export function itemStatus(job, item, record, root) {
-	if (record?.status === "done") return "done";
+	if (record?.status === "done") return outputLost(item, record, root) ? "pending" : "done";
 	if (record?.status === "failed") return (record.attempts ?? 0) >= job.retries + 1 ? "exhausted" : "failed";
 	if (record?.status === "running") return "pending";
 	if (job.inputs && item.output && root && existsSync(join(root, item.output))) return "done";
 	return "pending";
 }
 
-/** Counts per status for a job: `{ total, done, failed, pending }` (failed includes exhausted). */
+/** Whether `record` says the item is done while the output file the job declares for it is not there. */
+function outputLost(item, record, root) {
+	return Boolean(record?.status === "done" && item.output && root && !existsSync(join(root, item.output)));
+}
+
+/**
+ * Counts per status for a job: `{ total, done, failed, pending, running }` (failed includes
+ * exhausted; running are the items a live process is on, which are not counted as pending).
+ */
 export async function jobCounts(root, job, state) {
 	const items = await jobItems(root, job);
 	const records = state.jobs[job.name]?.items ?? {};
-	const counts = { total: items.length, done: 0, failed: 0, pending: 0 };
+	const counts = { total: items.length, done: 0, failed: 0, pending: 0, running: 0 };
 	for (const item of items) {
-		const s = itemStatus(job, item, records[item.key], root);
+		const s = liveOwner(root, job, item.key, records[item.key]) ? "running" : itemStatus(job, item, records[item.key], root);
 		counts[s === "exhausted" ? "failed" : s]++;
 	}
 	return counts;
@@ -543,11 +592,14 @@ async function ticketResolved(root, ticket) {
 
 /**
  * Run jobs (all, or those named) in order. Items run `concurrency` at a time; done items are
- * skipped, failed ones retried while attempts remain (`retries` + 1 in all). A job whose `after`
- * job failed or stopped in this run is skipped; `outcome` (name → "ok" | "failed") says the same
- * of jobs outside this run. `item` (an input path) runs that one item of the one named job afresh,
- * and throws when the job has no such item. Returns `{ code, summary }`:
- * code 0 all done, 2 some items failed, 3 stopped.
+ * skipped, failed ones retried while attempts remain (`retries` + 1 in all). An item another live
+ * run is on (its `running` record names a live owner) is left to that run, with `--force` and
+ * `--item` too: it is counted in the job's `busy`, and the job has not finished cleanly. A job
+ * whose `after` job failed, stopped or was left unfinished in this run is skipped; `outcome`
+ * (name → "ok" | "failed") says the same of jobs outside this run. `item` (an input path) runs
+ * that one item of the one named job afresh, and throws when the job has no such item.
+ * Returns `{ code, summary }`: code 0 all done, 2 some items failed or were left to another run,
+ * 3 stopped.
  */
 export async function runJobs(root, { jobs, names = [], item = null, force = false, retryFailed = false, dryRun = false, outcome = new Map(), log = console.log, now = () => Date.now() } = {}) {
 	jobs ??= await loadJobs(root);
@@ -588,8 +640,8 @@ export async function runJobs(root, { jobs, names = [], item = null, force = fal
 			outcome.set(job.name, "stopped");
 			break;
 		}
-		outcome.set(job.name, result.failed ? "failed" : "ok");
-		if (result.failed) anyFailed = true;
+		outcome.set(job.name, result.failed ? "failed" : result.busy ? "busy" : "ok");
+		if (result.failed || result.busy) anyFailed = true;
 	}
 	return { code: stopped ? 3 : anyFailed ? 2 : 0, summary };
 }
@@ -604,9 +656,52 @@ async function runJob(root, job, { only = null, force, retryFailed, dryRun, log,
 	}
 	// These start afresh whatever their state: every item with --force, the named one with --item.
 	const afresh = force || only != null;
-	const counts = { done: 0, ran: 0, failed: 0, skipped: 0, stopped: false };
-	if (!dryRun) {
-		await updateState(root, (state) => {
+	const counts = { done: 0, ran: 0, failed: 0, skipped: 0, busy: 0, stopped: false };
+	const label = (item) => item.input ?? "run";
+	const queue = [];
+	const notes = [];
+	let lost = 0;
+	// Every item is decided from one reading of the state: under the lock in a real run, so what
+	// is decided here cannot be undone by a run that started at the same moment.
+	const plan = async (state) => {
+		const records = state.jobs[job.name]?.items ?? {};
+		for (const item of items) {
+			// Another live run is on it: the item is that run's, whatever this one was asked to redo.
+			const pid = liveOwner(root, job, item.key, records[item.key]);
+			if (pid) {
+				counts.busy++;
+				notes.push(`jobs: ${job.name}: ${label(item)}: running in another run (pid ${pid}); left to it`);
+				continue;
+			}
+			const record = dryRun && (afresh || !job.inputs) ? undefined : records[item.key];
+			const status = afresh ? "pending" : itemStatus(job, item, record, root);
+			if (status === "done") {
+				counts.done++;
+				continue;
+			}
+			// What the state holds of the item now: a later change to it is another run's doing.
+			const seen = JSON.stringify(records[item.key]);
+			if (status === "exhausted" && !retryFailed) {
+				// Its failure ticket was resolved since: the item gets its attempts back, or it would
+				// stay failed (and hold back the jobs after this one) until someone ran --retry-failed.
+				if (record?.ticket && (await ticketResolved(root, record.ticket))) {
+					queue.push({ item, attempts: 0, seen });
+					continue;
+				}
+				counts.failed++;
+				counts.skipped++;
+				continue;
+			}
+			if (!afresh && outputLost(item, record, root)) {
+				lost++;
+				notes.push(`jobs: ${job.name}: ${label(item)}: done before, but ${item.output} is missing; it runs again`);
+			}
+			queue.push({ item, attempts: retryFailed ? 0 : attemptsUsed(job, record), seen });
+		}
+	};
+	if (dryRun) await plan(await readState(root));
+	else {
+		await updateState(root, async (state) => {
 			const js = jobState(state, job.name);
 			// One item re-run is not a run of the job: its schedule counts from the last whole run.
 			if (only == null) js.lastRun = new Date(now()).toISOString();
@@ -614,66 +709,83 @@ async function runJob(root, job, { only = null, force, retryFailed, dryRun, log,
 			// failure ticket stays on record through that, or each failed run would write a new one.
 			for (const key of only != null ? [only] : !job.inputs || force ? Object.keys(js.items) : []) {
 				const record = js.items[key];
+				// The record of an item a live run is on is that run's to write.
+				if (liveOwner(root, job, key, record)) continue;
 				if (record?.ticket) js.items[key] = { attempts: 0, log: record.log, ticket: record.ticket };
 				else delete js.items[key];
 			}
 			if (retryFailed) for (const r of Object.values(js.items)) if (r.status === "failed") r.attempts = 0;
+			await plan(state);
 		});
 	}
-	const state = await readState(root);
-	const records = state.jobs[job.name]?.items ?? {};
-	const queue = [];
-	for (const item of items) {
-		const record = dryRun && (afresh || !job.inputs) ? undefined : records[item.key];
-		const status = afresh ? "pending" : itemStatus(job, item, record, root);
-		if (status === "done") {
-			counts.done++;
-			continue;
-		}
-		if (status === "exhausted" && !retryFailed) {
-			// Its failure ticket was resolved since: the item gets its attempts back, or it would
-			// stay failed (and hold back the jobs after this one) until someone ran --retry-failed.
-			if (record?.ticket && (await ticketResolved(root, record.ticket))) {
-				queue.push({ item, attempts: 0 });
-				continue;
-			}
-			counts.failed++;
-			counts.skipped++;
-			continue;
-		}
-		// A record still "running" is an attempt that was cut short (the runner was killed
-		// mid-item): the item is pending again, and that attempt is redone, not counted.
-		const used = record?.status === "running" ? Math.min(record.attempts ?? 1, job.retries + 1) - 1 : (record?.attempts ?? 0);
-		queue.push({ item, attempts: retryFailed ? 0 : used });
-	}
-	log(`jobs: ${job.name}: ${items.length} item(s) · ${counts.done} done · ${queue.length} to run${counts.skipped ? ` · ${counts.skipped} failed with no retries left (--retry-failed)` : ""}`);
+	const toRun = `${queue.length} to run${lost ? ` (${lost} done before, output missing)` : ""}`;
+	const busy = counts.busy ? ` · ${counts.busy} running in another run (left to it)` : "";
+	log(`jobs: ${job.name}: ${items.length} item(s) · ${counts.done} done · ${toRun}${busy}${counts.skipped ? ` · ${counts.skipped} failed with no retries left (--retry-failed)` : ""}`);
+	for (const note of notes) log(note);
 	if (dryRun) {
 		for (const { item } of queue) log(`  would run: ${item.command}`);
 		return { ...counts, toRun: queue.length };
 	}
 
 	const maxAttempts = job.retries + 1;
-	const runItem = async ({ item, attempts }) => {
+	const runItem = async ({ item, attempts, seen }) => {
+		const id = itemId(root, job, item.key);
 		const startedAt = new Date(now()).toISOString();
 		let last = { code: 0 };
 		while (attempts < maxAttempts) {
 			if (stopRequested(root)) return "stopped";
-			attempts++;
-			await updateState(root, (s) => {
-				const items = jobState(s, job.name).items;
-				items[item.key] = { status: "running", attempts, startedAt, log: item.log, ...keepTicket(items[item.key]) };
+			// Take the item: read its record, decide, and write "running" with this process as its
+			// owner, all under the lock, so of two runs that want the item only one starts it.
+			const taken = await updateState(root, (s) => {
+				const records = jobState(s, job.name).items;
+				const record = records[item.key];
+				const pid = liveOwner(root, job, item.key, record);
+				if (pid) return { busy: pid };
+				if (JSON.stringify(record) !== seen) {
+					// Another run had the item since this one last looked: what it left decides.
+					const status = itemStatus(job, item, record, root);
+					if (status === "done" || status === "exhausted") return { [status]: true };
+					attempts = attemptsUsed(job, record);
+				}
+				attempts++;
+				records[item.key] = { status: "running", attempts, startedAt, owner: { pid: process.pid }, log: item.log, ...keepTicket(record) };
+				runningHere.add(id);
+				return {};
 			});
-			log(`jobs: ${job.name}: ${item.input ?? "run"} (attempt ${attempts}/${maxAttempts})`);
-			last = await runCommand(item.command, { cwd: root, env: job.env, logFile: join(root, item.log), timeoutMs: job.timeoutMin * 60_000 });
-			if (last.code === 0 && item.output && !existsSync(join(root, item.output))) {
-				appendLog(root, item.log, `[shiftwork jobs] exit 0 but output ${item.output} was not written\n`);
-				last = { code: 1, missingOutput: true };
+			if (taken.busy) {
+				counts.busy++;
+				log(`jobs: ${job.name}: ${label(item)}: running in another run (pid ${taken.busy}); left to it`);
+				return "busy";
 			}
-			const ok = last.code === 0;
-			await updateState(root, (s) => {
-				const items = jobState(s, job.name).items;
-				items[item.key] = { status: ok ? "done" : "failed", attempts, startedAt, finishedAt: new Date(now()).toISOString(), code: last.code, log: item.log, ...keepTicket(items[item.key]) };
-			});
+			if (taken.done) {
+				counts.done++;
+				log(`jobs: ${job.name}: ${label(item)}: done by another run meanwhile`);
+				return "done";
+			}
+			if (taken.exhausted) {
+				// That run counted the attempts and wrote the ticket, if the job writes one.
+				counts.failed++;
+				log(`jobs: ${job.name}: ${label(item)}: failed in another run meanwhile; log ${item.log}`);
+				return "failed";
+			}
+			let ok;
+			try {
+				log(`jobs: ${job.name}: ${label(item)} (attempt ${attempts}/${maxAttempts})`);
+				last = await runCommand(item.command, { cwd: root, env: job.env, logFile: join(root, item.log), timeoutMs: job.timeoutMin * 60_000 });
+				if (last.code === 0 && item.output && !existsSync(join(root, item.output))) {
+					appendLog(root, item.log, `[shiftwork jobs] exit 0 but output ${item.output} was not written\n`);
+					last = { code: 1, missingOutput: true };
+				}
+				ok = last.code === 0;
+				await updateState(root, (s) => {
+					const records = jobState(s, job.name).items;
+					records[item.key] = { status: ok ? "done" : "failed", attempts, startedAt, finishedAt: new Date(now()).toISOString(), code: last.code, log: item.log, ...keepTicket(records[item.key]) };
+					seen = JSON.stringify(records[item.key]);
+				});
+			} finally {
+				// The item is this run's until its result is on record (or the write of it failed).
+				runningHere.delete(id);
+			}
 			counts.ran++;
 			if (ok) {
 				counts.done++;
@@ -682,7 +794,7 @@ async function runJob(root, job, { only = null, force, retryFailed, dryRun, log,
 			if (stopRequested(root)) break;
 		}
 		counts.failed++;
-		log(`jobs: ${job.name}: ${item.input ?? "run"} failed (exit ${last.code}); log ${item.log}`);
+		log(`jobs: ${job.name}: ${label(item)} failed (exit ${last.code}); log ${item.log}`);
 		if (job.ticket && attempts >= maxAttempts) {
 			const already = (await readState(root)).jobs[job.name]?.items[item.key]?.ticket;
 			// One open ticket per failing item: a new one only once the one on record is resolved or gone.
@@ -806,7 +918,12 @@ function describeSchedule(schedule) {
 const USAGE = `usage: shiftwork jobs <list|run|watch|status> [options]
   list                         Jobs, schedule, next due time, item counts
   run [name...] [--force] [--retry-failed] [--dry-run]
-                               Run jobs (all, or the named ones) in order/after order
+                               Run jobs (all, or the named ones) in order/after order.
+                               A done item is skipped: one with an "output" runs again when
+                               that file is gone; one without is done by the record in
+                               .shiftwork/jobs-state.json alone, until --item or --force
+                               runs it again (--force: every item of the jobs run).
+                               An item another live run is on is left to it (exit 2)
   run <name> --item <input>    Run that one item of the job afresh; an error (exit 1) when
                                the job has no such item (a failure ticket's Verify)
   watch                        Run scheduled jobs when due, until STOP or Ctrl-C
@@ -842,7 +959,7 @@ export async function jobsCommand(argv, { log = console.log } = {}) {
 			const signals = values["dry-run"] ? null : installSignalStop({ root, log: console.error });
 			try {
 				const { code, summary } = await runJobs(root, { names, item: values.item, force: values.force, retryFailed: values["retry-failed"], dryRun: values["dry-run"], log });
-				if (!values["dry-run"]) for (const s of summary) if (!s.skipped) log(`jobs: ${s.name}: ${s.done} done · ${s.failed} failed${s.stopped ? " · stopped" : ""}`);
+				if (!values["dry-run"]) for (const s of summary) if (!s.skipped) log(`jobs: ${s.name}: ${s.done} done · ${s.failed} failed${s.busy ? ` · ${s.busy} running in another run` : ""}${s.stopped ? " · stopped" : ""}`);
 				return code;
 			} finally {
 				signals?.dispose();
@@ -868,7 +985,7 @@ async function listJobs(root, { log }) {
 		const c = await jobCounts(root, job, state);
 		const due = job.schedule ? new Date(nextDue(job.schedule, lastTurn(state, job.name).at)).toLocaleString() : "—";
 		const after = job.after.length ? ` · after ${job.after.join(", ")}` : "";
-		log(`${job.name}  [${describeSchedule(job.schedule)}${after}]  next: ${due}  items: ${c.done}/${c.total} done · ${c.failed} failed · ${c.pending} pending`);
+		log(`${job.name}  [${describeSchedule(job.schedule)}${after}]  next: ${due}  items: ${c.done}/${c.total} done · ${c.failed} failed · ${c.pending} pending${c.running ? ` · ${c.running} running` : ""}`);
 	}
 	return 0;
 }
@@ -881,12 +998,14 @@ async function jobsStatus(root, { names, log }) {
 		const js = state.jobs[job.name] ?? { items: {} };
 		const c = await jobCounts(root, job, state);
 		failed += c.failed;
-		log(`${job.name}: ${c.done}/${c.total} done · ${c.failed} failed · ${c.pending} pending${js.lastRun ? ` · last run ${js.lastRun}` : ""}`);
+		log(`${job.name}: ${c.done}/${c.total} done · ${c.failed} failed · ${c.pending} pending${c.running ? ` · ${c.running} running` : ""}${js.lastRun ? ` · last run ${js.lastRun}` : ""}`);
 		for (const item of await jobItems(root, job)) {
 			const record = js.items?.[item.key];
-			const s = itemStatus(job, item, record, root);
+			const pid = liveOwner(root, job, item.key, record);
+			const s = pid ? "running" : itemStatus(job, item, record, root);
 			if (s === "done") continue;
-			const extra = record ? ` · ${record.attempts} attempt(s)${record.code != null ? ` · exit ${record.code}` : ""} · ${record.log}${record.ticket ? ` · ticket ${record.ticket}` : ""}` : "";
+			const lost = outputLost(item, record, root) ? ` · done before, output ${item.output} is missing: runs again` : "";
+			const extra = record ? ` · ${record.attempts} attempt(s)${record.code != null ? ` · exit ${record.code}` : ""}${pid ? ` · pid ${pid}` : ""} · ${record.log}${record.ticket ? ` · ticket ${record.ticket}` : ""}${lost}` : "";
 			log(`  ${s.padEnd(9)} ${item.input ?? "(run)"}${extra}`);
 		}
 	}

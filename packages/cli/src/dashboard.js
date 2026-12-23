@@ -1,7 +1,8 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { CLAIMED, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, VERSION, workerLabel } from "./core/index.js";
+import { CLAIMED, detectTracker, loadTrackerConfig, openCooldowns, openRepoTracker, openRunState, parseModelRef, RESOLVED, shiftworkPath, ticketSection, VERSION, workerLabel } from "./core/index.js";
 import { formatBudget } from "./dry-run.js";
 import { readIssueState } from "./github-import.js";
 import { parsePostKey } from "./github-post.js";
@@ -77,17 +78,23 @@ const NEEDS_INFO = "needs-info";
 
 /**
  * Collect everything one dashboard frame needs: the tracker's tickets, the frontier,
- * live claims, the run state (`.shiftwork/shiftwork-run.json`), active cooldowns and a log
+ * live claims (the tracker is the one the runner works: `.scratch/`, or OpenSpec when the config
+ * says so or only `openspec/changes/` is there; `tracker` names it), the run state
+ * (`.shiftwork/shiftwork-run.json`), active cooldowns and a log
  * tail — the selected worker's when the view has one (`view.selectedWorker`, else the
  * first live worker's), plus, when details are open (`view.details`), that ticket's
  * body as `ticketDetails` (the What-to-build line and the latest shift report) —
  * and the GitHub tab's rows (`github`, from `.shiftwork/shiftwork-github.json` and the
  * tickets), and, while the Files tab is open (`view.tab`), the repo's markdown files (`files`,
  * else null: the walk is not worth a second's frame nobody looks at). A missing run state, log
- * or issue state yields null/empty, never a throw.
+ * or issue state yields null/empty, never a throw; nor does a config that does not load (its
+ * `tracker` choice is still read). Pass a ready `config` to skip loading it; `agentDir`
+ * keeps tests away from the user's real pi agent dir.
  */
-export async function collectDashboardState(root, { now = new Date(), logTail = LOG_TAIL, view = {} } = {}) {
-	const tracker = await openRepoTracker(root);
+export async function collectDashboardState(root, { now = new Date(), logTail = LOG_TAIL, view = {}, config, agentDir } = {}) {
+	config ??= await loadTrackerConfig(root, agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+	const kind = await detectTracker(root, config);
+	const tracker = await openRepoTracker(root, config);
 	const [tickets, frontier, claims, run, cooldowns] = await Promise.all([
 		tracker.list(),
 		tracker.frontier(),
@@ -96,10 +103,10 @@ export async function collectDashboardState(root, { now = new Date(), logTail = 
 		openCooldowns(root).active(now),
 	]);
 	const log = await tailShiftLog(root, run, logTail, view.selectedWorker ?? null);
-	const ticketDetails = view.details ? await readTicketDetails(tickets, view.details) : null;
+	const ticketDetails = view.details ? await readTicketDetails(tickets, view.details, kind) : null;
 	const github = await readGithubIssues(root, tickets);
 	const files = view.tab === "files" ? await listMarkdown(root).catch(() => []) : null;
-	return { now, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github, files };
+	return { now, tracker: kind, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github, files };
 }
 
 /**
@@ -298,8 +305,13 @@ function readOwnWorker(root, pid, ticket, dual) {
 	}
 }
 
-/** The open details: the ticket from the list plus, from its file, the What-to-build line and the latest shift report. */
-async function readTicketDetails(tickets, key) {
+/**
+ * The open details: the ticket from the list plus, from its file, the What-to-build line and the
+ * latest shift report. An OpenSpec task's file is its change's `.shiftwork.md`, shared by every
+ * task of the change: only the task's own `## N.M` section is read (nothing before the runner
+ * has written one), so another task's report or question is never shown as this one's.
+ */
+async function readTicketDetails(tickets, key, tracker) {
 	const [feature, number] = String(key).split("/");
 	const ticket = (tickets ?? []).find((t) => t.feature === feature && t.number === number) ?? null;
 	if (!ticket?.path) return { key, ticket, what: null, shift: [] };
@@ -309,7 +321,12 @@ async function readTicketDetails(tickets, key) {
 	} catch {
 		return { key, ticket, what: null, shift: [] };
 	}
-	const shift = latestShiftReport(text);
+	if (tracker === "openspec") {
+		const section = ticketSection(text, ticket);
+		// `ticketSection` gives the whole file back when the task has no section in it.
+		text = section === text ? "" : section;
+	}
+	const shift = latestShiftReport(text, tracker === "openspec");
 	return { key, ticket, what: field(text, "What to build"), shift, reason: needsInfoReason(shift, text) };
 }
 
@@ -332,9 +349,13 @@ function field(text, name) {
 	return match ? match[1].replace(/<!--.*?-->/g, "").trim() : null;
 }
 
-/** The last `### Shift …` block under `## Comments`, as its raw lines; empty without one. */
-function latestShiftReport(markdown) {
-	const comments = markdown.split(/^## /m).find((section) => section.startsWith("Comments"));
+/**
+ * The last `### Shift …` block under `## Comments`, as its raw lines; empty without one. With
+ * `whole` the text is searched as it is: an OpenSpec task's section has no `## Comments`, its
+ * shift reports sit right under the task's `## N.M` heading.
+ */
+function latestShiftReport(markdown, whole = false) {
+	const comments = whole ? markdown : markdown.split(/^## /m).find((section) => section.startsWith("Comments"));
 	if (!comments) return [];
 	const blocks = comments.split(/^### /m).filter((block) => /^Shift /.test(block));
 	if (!blocks.length) return [];
@@ -533,7 +554,7 @@ function tabBody(state, tab, height, now) {
 		case "queue": {
 			if (state.details) return detailsBody(state, height);
 			const rows = renderQueueRows(state, -1);
-			if (!rows.length) return plain(["Tickets: none (.scratch/<feature>/issues/*.md)"]);
+			if (!rows.length) return plain([noTickets(state)]);
 			const at = clampCursor(cursor.queue, rows.length);
 			const window = scrolled(renderQueueRows(state, at), at, height);
 			return { lines: window.lines, cursor: window.cursor, redRows: [], rows: hitRows(window) };
@@ -724,10 +745,15 @@ function tabSpans(now, tab) {
 
 // --- The Queue tab: feature folders and their tickets, the cursor row marked ---
 
+/** The empty queue's line: where the tracker in use (`state.tracker`) looks for tickets. */
+function noTickets(state) {
+	return `Tickets: none (${state.tracker === "openspec" ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md"})`;
+}
+
 function renderQueueSection(state, now) {
 	const filter = state.featureFilter ?? null;
 	const tickets = filter ? (state.tickets ?? []).filter((t) => t.feature === filter) : (state.tickets ?? []);
-	if (!tickets.length) return ["Tickets: none (.scratch/<feature>/issues/*.md)"];
+	if (!tickets.length) return [noTickets(state)];
 	const frontier = (state.frontier ?? []).filter((t) => !filter || t.feature === filter);
 	const keyOf = (t) => `${t.feature}/${t.number}`;
 	const lines = [`Frontier: ${frontier.map(keyOf).join(" · ") || "empty"} (${frontier.length} ready of ${tickets.length})`];

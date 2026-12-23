@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { openTracker } from "./core/index.js";
 
-import { applyAnnotations, normalizeAnnotations, splitAnnotations } from "./annotations.js";
+import { applyAnnotations, formatItem, normalizeAnnotations, splitAnnotations } from "./annotations.js";
 import { renderMarkdown } from "./markdown.js";
 
 /** The files `shiftwork annotate` opens. */
@@ -17,11 +17,12 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RESULTS = 300;
 const MAX_PER_FILE = 20;
 
-/** An error the server answers with `status`. */
+/** An error the server answers with `status`; `data` goes into the answer beside the message. */
 export class DocError extends Error {
-	constructor(status, message) {
+	constructor(status, message, data = {}) {
 		super(message);
 		this.status = status;
+		this.data = data;
 	}
 }
 
@@ -88,6 +89,9 @@ const isTicket = (path) => /^\.scratch\/[^/]+\/issues\/[^/]+\.md$/.test(path);
 
 const hashOf = (text) => createHash("sha1").update(text).digest("hex").slice(0, 16);
 
+/** The version of a document's annotations: it changes when they do, and not with the text around them. */
+const versionOf = (annotations) => hashOf(annotations.map(formatItem).join("\n"));
+
 /** The pid of the live runner whose claim holds this ticket file, or null. */
 async function claimedBy(root, file, path) {
 	if (!isTicket(path)) return null;
@@ -102,16 +106,17 @@ async function claimedBy(root, file, path) {
 }
 
 /**
- * A document for the page: its body rendered, its headings, its annotations, and a hash of the
- * file as read. `claimedBy` is the pid of a live runner working the ticket (its file is the
- * runner's to write then), else null.
+ * A document for the page: its body rendered, its headings, its annotations, a hash of the
+ * file as read, and the `version` of its annotations (what a save names as the list it started
+ * from). `claimedBy` is the pid of a live runner working the ticket (its file is the runner's
+ * to write then), else null.
  */
 export async function readDoc(root, path) {
 	const file = await resolveDoc(root, path);
 	const text = await readFile(file, "utf8");
 	const { body, annotations } = splitAnnotations(text);
 	const { html, headings, lines } = renderMarkdown(body);
-	return { path, html, headings, lines, annotations, hash: hashOf(text), ticket: isTicket(path), claimedBy: await claimedBy(root, file, path) };
+	return { path, html, headings, lines, annotations, hash: hashOf(text), version: versionOf(annotations), ticket: isTicket(path), claimedBy: await claimedBy(root, file, path) };
 }
 
 /** Only the annotations of a document (no rendering). */
@@ -120,35 +125,89 @@ export async function readAnnotations(root, path) {
 	return splitAnnotations(await readFile(file, "utf8")).annotations;
 }
 
+/** The saves waiting on each file: one at a time, so a check and its write are never interleaved with another's. */
+const turns = new Map();
+
+function inTurn(file, fn) {
+	const run = (turns.get(file) ?? Promise.resolve()).then(fn, fn);
+	const settled = run.catch(() => {});
+	turns.set(file, settled);
+	settled.then(() => {
+		if (turns.get(file) === settled) turns.delete(file);
+	});
+	return run;
+}
+
+/** How often a save starts over because the file changed under it, before it gives up. */
+const SAVE_TRIES = 5;
+
 /**
  * Replace a document's annotations. The file is read afresh and only its annotations block
  * changes, so text an agent or a runner wrote since the page loaded stays. Refused while a live
  * runner holds the ticket: that file is the runner's alone until the shift ends.
  *
+ * `base` is the `version` of the annotations the caller's list was made from. When the file
+ * holds other annotations by now (a second tab saved, an agent deleted an item) the save is
+ * refused with 409 and nothing is written: the error carries the document as it is
+ * (`data.doc`), for the caller to merge its list with. Without `base` the list replaces
+ * whatever is there. A list that would make the file larger than the page opens is refused
+ * with 413 before anything is written.
+ *
+ * @param {string} root
+ * @param {string} path
+ * @param {unknown} input
+ * @param {{ base?: string }} [options]
  * @returns the document as {@link readDoc} gives it, after the write
  */
-export async function saveAnnotations(root, path, input) {
+export async function saveAnnotations(root, path, input, { base } = {}) {
 	const file = await resolveDoc(root, path);
-	const pid = await claimedBy(root, file, path);
-	if (pid) throw new DocError(409, `a runner (pid ${pid}) is working this ticket: its file is the runner's until the shift ends`);
-	const text = await readFile(file, "utf8");
-	const { body } = splitAnnotations(text);
-	let annotations;
-	try {
-		annotations = normalizeAnnotations(input, body.split("\n").length);
-	} catch (error) {
-		throw new DocError(400, error.message);
-	}
-	const next = applyAnnotations(text, annotations, { ticket: isTicket(path) });
-	if (next !== text) await writeAtomic(file, next);
-	return readDoc(root, path);
+	return inTurn(file, async () => {
+		const pid = await claimedBy(root, file, path);
+		if (pid) throw new DocError(409, `a runner (pid ${pid}) is working this ticket: its file is the runner's until the shift ends`);
+		for (let attempt = 1; ; attempt++) {
+			const text = await readFile(file, "utf8");
+			const { body, annotations: stored } = splitAnnotations(text);
+			if (base !== undefined && base !== null && base !== versionOf(stored)) {
+				throw new DocError(409, "the annotations in the file changed since this page read them: nothing was written", { conflict: true, doc: await readDoc(root, path) });
+			}
+			let annotations;
+			try {
+				annotations = normalizeAnnotations(input, body.split("\n").length);
+			} catch (error) {
+				throw new DocError(400, error.message);
+			}
+			const next = applyAnnotations(text, annotations, { ticket: isTicket(path) });
+			if (next === text) break;
+			// Checked before the write: a file the page could not open again must never be written.
+			if (Buffer.byteLength(next, "utf8") > MAX_BYTES) {
+				throw new DocError(413, `${path}: with these annotations the file would be larger than ${MAX_BYTES / 1024 / 1024} MB: nothing was written`);
+			}
+			if (await writeAtomic(file, next, text)) break;
+			// Another process wrote the file between the read and the write: look again.
+			if (attempt >= SAVE_TRIES) throw new DocError(409, `${path}: the file keeps changing: nothing was written`);
+		}
+		return readDoc(root, path);
+	});
 }
 
-async function writeAtomic(path, content) {
+/**
+ * Put `content` in place of the file at `path` in one step, with the file's own permissions
+ * (a private file stays private). With `expected`, only when the file still holds that text:
+ * false, and nothing written, when it changed.
+ */
+async function writeAtomic(path, content, expected) {
 	const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
 	try {
-		await writeFile(tmp, content);
+		const { mode } = await stat(path);
+		// Created private, then given the original's mode: never readable by more than the original is.
+		await writeFile(tmp, content, { mode: 0o600, flag: "wx" });
+		await chmod(tmp, mode & 0o7777);
+		if (expected !== undefined && (await readFile(path, "utf8")) !== expected) {
+			await unlink(tmp).catch(() => {});
+			return false;
+		}
 		await rename(tmp, path);
+		return true;
 	} catch (error) {
 		await unlink(tmp).catch(() => {});
 		throw error;

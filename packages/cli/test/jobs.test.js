@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -54,6 +54,18 @@ async function gate(command, cwd) {
 		({ stdout }) => ({ code: 0, stdout, stderr: "" }),
 		(error) => ({ code: error.code ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
 	);
+}
+
+/** Wait until `path` is there: a handshake by file, not a guessed time. Throws when `child` ends without having made it. */
+async function appears(path, child) {
+	let ended = false;
+	child.once("exit", () => {
+		ended = true;
+	});
+	while (!existsSync(path)) {
+		if (ended) throw new Error(`the process ended and left no ${path}`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
 }
 
 // ---------- validation ----------
@@ -403,6 +415,152 @@ test("an item that failed, or was cut short, is not done because it left an outp
 	// An output with no record of a run behind it still counts as done.
 	const fresh = await repo({ "in/a.txt": "", "out/a.out": "by hand\n", "convert.sh": "exit 9\n" }, jobs);
 	assert.equal((await runJobs(fresh, { log: quiet })).code, 0);
+});
+
+test("a second run leaves an item to the live run that took it, with --force and --item too", async () => {
+	// The item's first run waits for `release`. A second run of it would return at once, its line left in `ran`.
+	const run = "echo {stem} >> ran; if [ -f started ]; then exit 0; fi; touch started; while [ ! -f release ]; do sleep 0.05; done";
+	const root = await repo({ "in/a.txt": "" }, [{ name: "pay", run, inputs: "in/*.txt" }]);
+	const first = promisify(execFile)(process.execPath, [bin, "jobs", "run", "--dir", root]);
+	const pid = first.child.pid;
+	try {
+		await appears(join(root, "started"), first.child);
+		const taken = (await readState(root)).jobs.pay.items["in/a.txt"];
+		assert.deepEqual([taken.status, taken.attempts, taken.owner], ["running", 1, { pid }]);
+
+		const lines = [];
+		const second = await runJobs(root, { log: (l) => lines.push(l) });
+		assert.equal(second.code, 2, lines.join("\n"));
+		assert.equal(second.summary[0].busy, 1);
+		assert.ok(lines.includes("jobs: pay: 1 item(s) · 0 done · 0 to run · 1 running in another run (left to it)"), lines.join("\n"));
+		assert.ok(lines.includes(`jobs: pay: in/a.txt: running in another run (pid ${pid}); left to it`), lines.join("\n"));
+		// Run it afresh, whatever its state: but not out of the hands of a run that is at it.
+		assert.equal((await runJobs(root, { log: quiet, force: true })).code, 2);
+		assert.equal((await runJobs(root, { log: quiet, names: ["pay"], item: "in/a.txt" })).code, 2);
+		const dry = await runJobs(root, { log: (l) => lines.push(l), dryRun: true });
+		assert.equal(dry.summary[0].toRun, 0);
+		assert.doesNotMatch(lines.join("\n"), /would run/);
+		// A second process, as the audit started it.
+		const other = await promisify(execFile)(process.execPath, [bin, "jobs", "run", "--dir", root]).catch((error) => error);
+		assert.equal(other.code, 2, other.stdout + other.stderr);
+		assert.match(other.stdout, /^jobs: pay: 0 done · 0 failed · 1 running in another run$/m);
+
+		lines.length = 0;
+		assert.equal(await jobsCommand(["status", "--dir", root], { log: (l) => lines.push(l) }), 0);
+		assert.match(lines[0], /^pay: 0\/1 done · 0 failed · 0 pending · 1 running · last run /);
+		assert.equal(lines[1], `  running   in/a.txt · 1 attempt(s) · pid ${pid} · logs/jobs/pay/a.log`);
+		lines.length = 0;
+		await jobsCommand(["list", "--dir", root], { log: (l) => lines.push(l) });
+		assert.match(lines[0], /items: 0\/1 done · 0 failed · 0 pending · 1 running$/);
+
+		assert.equal(await readFile(join(root, "ran"), "utf8"), "a\n");
+		assert.deepEqual((await readState(root)).jobs.pay.items["in/a.txt"].owner, { pid }, "the record is still the first run's");
+	} finally {
+		await writeFile(join(root, "release"), "");
+		await first.catch(() => {});
+	}
+	assert.match((await first).stdout, /^jobs: pay: 1 done · 0 failed$/m);
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\n");
+	const record = (await readState(root)).jobs.pay.items["in/a.txt"];
+	assert.deepEqual([record.status, record.attempts, record.owner], ["done", 1, undefined]);
+	const lines = [];
+	assert.equal((await runJobs(root, { log: (l) => lines.push(l) })).code, 0);
+	assert.match(lines.join("\n"), /1 done · 0 to run$/);
+});
+
+test("two runs started at once run every item once between them", async () => {
+	const root = await repo({ "in/a.txt": "", "in/b.txt": "", "in/c.txt": "" }, [{ name: "j", run: "echo {stem} >> ran", inputs: "in/*.txt" }]);
+	await Promise.all([runJobs(root, { log: quiet }), runJobs(root, { log: quiet })]);
+	assert.deepEqual((await readFile(join(root, "ran"), "utf8")).trim().split("\n").sort(), ["a", "b", "c"]);
+	const { items } = (await readState(root)).jobs.j;
+	assert.deepEqual(
+		Object.values(items).map((r) => [r.status, r.attempts, r.owner]),
+		Array(3).fill(["done", 1, undefined]),
+	);
+	// With two at a time in each run as well.
+	const wide = await repo({ "in/a.txt": "", "in/b.txt": "", "in/c.txt": "", "in/d.txt": "" }, [{ name: "j", run: "echo {stem} >> ran", inputs: "in/*.txt", concurrency: 2 }]);
+	await Promise.all([runJobs(wide, { log: quiet }), runJobs(wide, { log: quiet }), runJobs(wide, { log: quiet })]);
+	assert.deepEqual((await readFile(join(wide, "ran"), "utf8")).trim().split("\n").sort(), ["a", "b", "c", "d"]);
+});
+
+test("an item whose owner is gone, or that an earlier version left running with no owner, runs again", async () => {
+	const root = await repo({ "in/a.txt": "", "in/b.txt": "", "in/c.txt": "" }, [{ name: "j", run: "echo {stem} >> ran", inputs: "in/*.txt", retries: 1 }]);
+	const gone = promisify(execFile)(process.execPath, ["-e", ""]);
+	await gone;
+	const items = {
+		// The process that took it has ended.
+		"in/a.txt": { status: "running", attempts: 1, startedAt: "2026-01-01T00:00:00.000Z", owner: { pid: gone.child.pid }, log: "logs/jobs/j/a.log" },
+		// This very pid, but no item this process is running: what a killed run leaves where every run
+		// starts as the same pid (a container). It was on its last attempt.
+		"in/b.txt": { status: "running", attempts: 2, startedAt: "2026-01-01T00:00:00.000Z", owner: { pid: process.pid }, log: "logs/jobs/j/b.log" },
+		// As 0.5.0 and earlier wrote it: nobody named.
+		"in/c.txt": { status: "running", attempts: 1, startedAt: "2026-01-01T00:00:00.000Z", log: "logs/jobs/j/c.log" },
+	};
+	await writeFile(join(root, ".shiftwork/jobs-state.json"), JSON.stringify({ jobs: { j: { items } } }));
+	const lines = [];
+	await jobsCommand(["status", "--dir", root], { log: (l) => lines.push(l) });
+	assert.equal(lines[0], "j: 0/3 done · 0 failed · 3 pending");
+	const { code, summary } = await runJobs(root, { log: (l) => lines.push(l) });
+	assert.equal(code, 0, lines.join("\n"));
+	assert.equal(summary[0].busy, 0);
+	assert.ok(lines.includes("jobs: j: 3 item(s) · 0 done · 3 to run"), lines.join("\n"));
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\nb\nc\n");
+	const state = await readState(root);
+	// The cut-short attempts are redone, not counted twice, and a finished item names no owner.
+	assert.deepEqual(
+		Object.values(state.jobs.j.items).map((r) => [r.status, r.attempts, r.owner]),
+		[
+			["done", 1, undefined],
+			["done", 2, undefined],
+			["done", 1, undefined],
+		],
+	);
+});
+
+test("a done item whose output is gone runs again, and the run says so", async () => {
+	const root = await repo({ "in/a.txt": "A", "in/b.txt": "B" }, [{ name: "copy", run: "mkdir -p out && cp {input} {output} && echo {stem} >> ran", inputs: "in/*.txt", output: "out/{stem}.txt" }]);
+	assert.equal((await runJobs(root, { log: quiet })).code, 0);
+	await rm(join(root, "out/a.txt"));
+
+	const lines = [];
+	const log = (l) => lines.push(l);
+	assert.equal(await jobsCommand(["status", "--dir", root], { log }), 0);
+	assert.match(lines[0], /^copy: 1\/2 done · 0 failed · 1 pending · last run /);
+	assert.equal(lines[1], "  pending   in/a.txt · 1 attempt(s) · exit 0 · logs/jobs/copy/a.log · done before, output out/a.txt is missing: runs again");
+	lines.length = 0;
+	await runJobs(root, { log, dryRun: true });
+	assert.deepEqual(lines, [
+		"jobs: copy: 2 item(s) · 1 done · 1 to run (1 done before, output missing)",
+		"jobs: copy: in/a.txt: done before, but out/a.txt is missing; it runs again",
+		"  would run: mkdir -p out && cp in/a.txt out/a.txt && echo a >> ran",
+	]);
+	lines.length = 0;
+	assert.equal((await runJobs(root, { log })).code, 0);
+	assert.deepEqual(lines.slice(0, 3), [
+		"jobs: copy: 2 item(s) · 1 done · 1 to run (1 done before, output missing)",
+		"jobs: copy: in/a.txt: done before, but out/a.txt is missing; it runs again",
+		"jobs: copy: in/a.txt (attempt 1/1)",
+	]);
+	assert.equal(await readFile(join(root, "out/a.txt"), "utf8"), "A");
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\nb\na\n");
+	lines.length = 0;
+	await runJobs(root, { log });
+	assert.deepEqual(lines, ["jobs: copy: 2 item(s) · 2 done · 0 to run"]);
+});
+
+test("without an output the state alone says an item is done, and the help says how to run it again", async () => {
+	const root = await repo({ "in/a.txt": "" }, [{ name: "send", run: "echo {stem} >> ran", inputs: "in/*.txt" }]);
+	await runJobs(root, { log: quiet });
+	const lines = [];
+	await runJobs(root, { log: (l) => lines.push(l) });
+	assert.deepEqual(lines, ["jobs: send: 1 item(s) · 1 done · 0 to run"]);
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\n");
+	lines.length = 0;
+	assert.equal(await jobsCommand(["--help"], { log: (l) => lines.push(l) }), 0);
+	assert.match(lines.join("\n").replace(/\s+/g, " "), /one with an "output" runs again when that file is gone; one without is done by the record in \.shiftwork\/jobs-state\.json alone, until --item or --force runs it again/);
+	await runJobs(root, { log: quiet, names: ["send"], item: "in/a.txt" });
+	await runJobs(root, { log: quiet, force: true });
+	assert.equal(await readFile(join(root, "ran"), "utf8"), "a\na\na\n");
 });
 
 test("failure tickets an earlier version wrote get the gate that re-runs their item", async () => {

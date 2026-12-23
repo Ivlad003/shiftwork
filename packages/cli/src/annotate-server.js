@@ -43,7 +43,7 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave, sear
 	const server = createServer((request, response) => {
 		handle(request, response).catch((error) => {
 			const status = error instanceof DocError ? error.status : 500;
-			send(response, status, { error: error.message });
+			send(response, status, { ...(error instanceof DocError ? error.data : {}), error: error.message });
 		});
 	});
 
@@ -72,7 +72,8 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave, sear
 				return send(response, 200, await readDoc(root, path));
 			case "PUT /api/doc": {
 				const body = await readJson(request);
-				const doc = await saveAnnotations(root, path, body.annotations);
+				// `base`: the version of the annotations the page's list was made from (a 409 when the file has others by now).
+				const doc = await saveAnnotations(root, path, body.annotations, { base: typeof body.base === "string" ? body.base : undefined });
 				onSave?.(path);
 				return send(response, 200, doc);
 			}

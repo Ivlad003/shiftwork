@@ -53,6 +53,28 @@ export async function loadConfig(root, userDir) {
 	}
 }
 
+/**
+ * The config for a command that only reads the tickets (status, the TUI, graph, pi's `/shift`):
+ * the whole config when it loads, else the fields that pick the tracker (`tracker`, `openspec`)
+ * as the files give them, so those commands read the tracker `shiftwork run` will work even
+ * while the rest of the config is not ready (no model yet, a bad field: the run's to report).
+ * Never throws.
+ */
+export async function loadTrackerConfig(root, userDir) {
+	try {
+		return await loadConfig(root, userDir);
+	} catch {
+		const read = (path) => readJson(path).catch(() => undefined);
+		const user = userDir ? await read(join(userDir, "shiftwork.json")) : undefined;
+		const project = await read(shiftworkPath(root, "shiftwork.json", { warn: () => {} }));
+		const merged = merge(merge({}, isPlainObject(user?.data) ? user.data : {}), isPlainObject(project?.data) ? project.data : {});
+		const config = {};
+		if (merged.tracker === "scratch" || merged.tracker === "openspec") config.tracker = merged.tracker;
+		if (isPlainObject(merged.openspec)) config.openspec = merged.openspec;
+		return config;
+	}
+}
+
 /** Validate and default a config object. Throws `field.path: problem`. */
 export function validateConfig(input) {
 	const config = { ...DEFAULTS, ...stripUndefined(input) };

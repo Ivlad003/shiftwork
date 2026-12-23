@@ -179,10 +179,10 @@ async function isSpecPaused(specPath) {
 		return false;
 	}
 }
-export { applyStatusLine, formatTicketsTable, openTracker, setSpecStatus } from "./tracker.js";
+export { applyStatusLine, compareTicketNumbers, formatTicketsTable, openTracker, setSpecStatus } from "./tracker.js";
 export { detectTracker, openOpenSpecTracker, openRepoTracker, parseTasks } from "./openspec.js";
 export { openCooldowns } from "./cooldowns.js";
-export { lockPath, withLock } from "./lock.js";
+export { isAlive, lockPath, withLock } from "./lock.js";
 export { isShiftworkFile, LEGACY_DIR, LEGACY_HINT, legacyFiles, SHIFTWORK_DIR, shiftworkPath, stateDir } from "./paths.js";
 export { noRunState, openRunState, workerLabel } from "./run-state.js";
 export {
@@ -204,6 +204,7 @@ export {
 	GITHUB_LABELS_IN_REQUIRED,
 	LIMIT_NAMES,
 	loadConfig,
+	loadTrackerConfig,
 	normalizeUnlimited,
 	THINKING_LEVELS,
 	validateConfig,

@@ -484,6 +484,8 @@ export async function runFrontier({
 			// the ticket is resolved, and the review reads the landed change in the repo.
 			const beforeLand = t.status === READY;
 			const cwd = beforeLand ? (await workspace.prepare(t)).cwd : undefined;
+			// As in the worker's own before-land review: only the commit this review is given may land.
+			const keeper = beforeLand ? reviewedBranchKeeper({ ticket: t, workspace, pin: await reviewPin(workspace, t) }) : null;
 			const outcome = await runReviewShift({
 				runState: state,
 				root,
@@ -503,6 +505,7 @@ export async function runFrontier({
 							target: typeof workspace.target === "function" ? await workspace.target(t) : undefined,
 							// The branch has not landed yet: a follow-up is filed only once it does.
 							deferFollowUp: true,
+							beforeVerify: keeper.beforeVerify,
 						}
 					: { landed: lastLandedLine(text) }),
 				resumed: true,
@@ -513,7 +516,10 @@ export async function runFrontier({
 				// No worker shift on a ticket that owes a verdict: the frontier skips it this run,
 				// and the verdict stays owed to the next one (the `Not run` note alone would end it).
 				if (outcome.verdict === "skip") await tracker.appendComment(t, "- Review: not finished (no reviewer free this run)");
-				else summary.stoppedReason ??= "STOP file";
+				else {
+					summary.stoppedReason ??= "STOP file";
+					if (keeper) await keeper.settle();
+				}
 				seen.add(seenKey(t));
 				return;
 			}
@@ -522,15 +528,17 @@ export async function runFrontier({
 				// judged. A landing that fails or conflicts is not reworked here — no worker shift —
 				// so the branch is kept and a human lands it.
 				if (outcome.verdict === "accept" || outcome.verdict === "follow-up") {
-					const landingNotes = [];
-					// As after the worker's own before-land review: land only the work the review saw.
-					if (typeof workspace.discardAfterReview === "function") {
-						const discarded = await workspace.discardAfterReview(t);
-						if (discarded.length) landingNotes.push(`- Discarded after review: ${discarded.join(", ")}`);
-					}
+					// As after the worker's own before-land review: land only the commit the review was
+					// given, and only over a green gate.
+					await keeper.settle();
+					const landingNotes = keeper.notes();
+					const refused = keeper.kept.error ?? gateFailure(outcome.verify);
 					// No worker shift here, so a landing conflict is not redone (`conflictRedone`): it
 					// is reported as a failed landing, the branch kept for a human.
-					const landing = await landResolvedBranch({ ticket: t, workspace, verify, config, cwd, notes: landingNotes, conflictRedone: true, discardAfterReview: true });
+					const landing = refused
+						? { outcome: NEEDS_INFO, reason: refused }
+						: await landResolvedBranch({ ticket: t, workspace, verify, config, cwd, notes: landingNotes, conflictRedone: true, discardAfterReview: true });
+					if (refused) landingNotes.push(`- Not landed: ${refused}`);
 					if (landing.outcome === "landed") {
 						if (outcome.verdict === "follow-up") {
 							const followUp = await createFollowUp(tracker, t, { root, type: t.type, reason: outcome.reason, verify: t.verify });
@@ -1224,6 +1232,8 @@ async function workTicket({ root, ticket, tracker, backend, verify, contextGate,
 				// The reviewer judges `git diff <target>...HEAD`: commit the shift's work on the branch
 				// first (the landing's own commit), or that range is empty.
 				if (typeof workspace.commit === "function") await workspace.commit(ticket);
+				// Only that commit may land, whatever the reviewer does in the worktree.
+				const keeper = reviewedBranchKeeper({ ticket, workspace, pin: await reviewPin(workspace, ticket) });
 				review = await runReviewShift({
 					runState,
 					root,
@@ -1243,6 +1253,7 @@ async function workTicket({ root, ticket, tracker, backend, verify, contextGate,
 					authBlocked,
 					// A follow-up is filed only once the branch has landed: not for work that never lands.
 					deferFollowUp: true,
+					beforeVerify: keeper.beforeVerify,
 				});
 				if (review.verdict === "reopen") {
 					// Reopen rounds are bounded: after review.maxRounds reopens on one ticket a human
@@ -1266,6 +1277,9 @@ async function workTicket({ root, ticket, tracker, backend, verify, contextGate,
 				// A review stopped by the runner stopping is no missing verdict: no retry, no needs-info —
 				// nothing lands, the ticket goes back to the frontier, the next run reviews it again.
 				if (review.verdict === "stopped") {
+					// The stopped review judged nothing: the branch goes back to the commit it was given,
+					// so the next run's review starts from the shift's work alone.
+					await keeper.settle();
 					await tracker.setStatus(ticket, READY);
 					return { action: "stop", reason: "STOP file" };
 				}
@@ -1277,14 +1291,21 @@ async function workTicket({ root, ticket, tracker, backend, verify, contextGate,
 					await tracker.setStatus(ticket, READY);
 					return { action: "deferred", reason: `review not run: ${review.reason}`, review };
 				}
-				// accept or follow-up (filed below, once landed): land.
-				const landingNotes = [];
-				// What the review round left in the worktree (reviewer edits, verify strays) is
-				// discarded first, so the landing commits only the work the review saw; the
-				// discarded paths go into the landing notes.
-				if (typeof workspace.discardAfterReview === "function") {
-					const discarded = await workspace.discardAfterReview(ticket);
-					if (discarded.length) landingNotes.push(`- Discarded after review: ${discarded.join(", ")}`);
+				// accept or follow-up (filed below, once landed): land — the commit the review was
+				// given, and only over a green gate. What the review round left in the worktree was
+				// dropped before its gate ran (`keeper.beforeVerify`: reviewer commits and edits); what
+				// the gate itself left (verify strays) is discarded now, so the landing commits only
+				// the work the review saw. The discarded paths go into the landing notes.
+				await keeper.settle();
+				const landingNotes = keeper.notes();
+				const refused = keeper.kept.error ?? gateFailure(review.verify);
+				if (refused) {
+					// An accept over a red gate lands nothing: the branch is kept and a human looks.
+					landingNotes.push(`- Not landed: ${refused}`, `- Branch kept: ${(await workspace.keep(ticket)).branch}`);
+					if (review.verdict === "follow-up") landingNotes.push("- Follow-up: not filed — the branch did not land");
+					await tracker.appendComment(ticket, landingNotes.join("\n"));
+					await tracker.setStatus(ticket, NEEDS_INFO);
+					return { action: NEEDS_INFO, reason: `${refused}; the branch is kept`, review };
 				}
 				const landing = await landResolvedBranch({ ticket, workspace, verify, config, cwd, notes: landingNotes, conflictRedone, discardAfterReview: true });
 				if (landing.outcome === "redo") {
@@ -1784,9 +1805,15 @@ async function runDualShift({ root, ticket, backend, config, route, cwd, prompt,
  * A resumed review (`resumed`, `reviewUnfinishedReviews`): the ticket's earlier review
  * never finished, so this one owes its verdict; its prompt says so and points at the
  * ticket's last `- Landed:` line (`landed`), since `git log -3` no longer has to reach it.
- * @returns {Promise<{ verdict: "accept" | "reopen" | "follow-up" | "none" | "skip" | "stopped", reason: string, warnings?: string[], followUp?: object }>}
+ * After the verdict the verify gate runs once more and its result is returned (`verify`, null
+ * when the ticket has no gate). Before-land the verdict alone lands nothing: the caller lands
+ * only over a green gate, and `beforeVerify(verdict)`, run just before the gate, is where it
+ * puts the worktree back to the commit the review was given, so the gate judges what would
+ * land. After-land the commit is in already: a red gate is recorded in the review comment with
+ * its output, and the verdict stands.
+ * @returns {Promise<{ verdict: "accept" | "reopen" | "follow-up" | "none" | "skip" | "stopped", reason: string, warnings?: string[], followUp?: object, verify?: object | null }>}
  */
-async function runReviewShift({ root, ticket, tracker, backend, verify, config, clock, cooldowns, log, type, landed, slots, cwd, target, deferFollowUp = false, resumed = false, authBlocked = [], runState, classify = classifyError }) {
+async function runReviewShift({ root, ticket, tracker, backend, verify, config, clock, cooldowns, log, type, landed, slots, cwd, target, deferFollowUp = false, resumed = false, authBlocked = [], runState, classify = classifyError, beforeVerify }) {
 	const review = config.review;
 	// Plan on the review tier as if the ticket were untyped and unrouted: the review is its own job.
 	// The review's own budget: ticket, tier and model budgets never cap it, and no
@@ -1873,6 +1900,7 @@ async function runReviewShift({ root, ticket, tracker, backend, verify, config, 
 	// kept (before-land, by the caller); the review is recorded as none.
 	if (verdict === "none") await tracker.setStatus(ticket, NEEDS_INFO);
 
+	if (beforeVerify) await beforeVerify(verdict);
 	const verifyResult = ticket.verify.length ? await verify(ticket.verify, cwd ?? root) : null;
 	let followUp;
 	if (verdict === "follow-up" && !deferFollowUp) followUp = await createFollowUp(tracker, ticket, { root, type, reason, verify: ticket.verify });
@@ -1883,7 +1911,54 @@ async function runReviewShift({ root, ticket, tracker, backend, verify, config, 
 			...(verdict === "none" ? [`<shiftwork:needs-info reason="${NO_VERDICT_REASON}"/>`] : []),
 		].join("\n"),
 	);
-	return { verdict, reason, warnings, followUp };
+	return { verdict, reason, warnings, followUp, verify: verifyResult };
+}
+
+/** Why the gate a review ended with does not let its change stand, or null when it passed or there was none. */
+function gateFailure(verifyResult) {
+	if (!verifyResult || verifyResult.ok) return null;
+	const failed = verifyResult.results?.find((r) => r.code !== 0) ?? verifyResult;
+	return `verify gate failed after the review at \`${failed.cmd}\` (exit ${failed.code})`;
+}
+
+/**
+ * Keeps a before-land review from changing what lands. `pin` is the commit the review is given
+ * (the branch's head once the shift's work is committed). `settle` puts the worktree back there:
+ * a commit the reviewer made, a branch it switched to or a rebase it left half-done is undone
+ * (`workspace.rewind`), then its uncommitted edits and strays are discarded
+ * (`workspace.discardAfterReview`). `beforeVerify` does that once the verdict lets the branch
+ * land, before the review's gate runs, so the gate judges the very commit that would land.
+ * `kept` collects the note lines, the discarded paths and an error that stops the landing.
+ */
+function reviewedBranchKeeper({ ticket, workspace, pin }) {
+	const kept = { notes: [], discarded: [], error: null };
+	async function settle() {
+		try {
+			if (pin && typeof workspace.rewind === "function" && (await workspace.rewind(ticket, pin))) {
+				kept.notes.push(`- Review moved the branch: put back at the reviewed commit ${pin.slice(0, 7)}`);
+			}
+			if (typeof workspace.discardAfterReview === "function") {
+				for (const path of await workspace.discardAfterReview(ticket)) if (!kept.discarded.includes(path)) kept.discarded.push(path);
+			}
+		} catch (error) {
+			kept.error = `could not put the branch back at the reviewed commit: ${error.message}`;
+		}
+	}
+	return {
+		kept,
+		settle,
+		beforeVerify: (verdict) => (verdict === "accept" || verdict === "follow-up" ? settle() : undefined),
+		/** The landing's notes so far: the branch put back, then every path discarded, in one line. */
+		notes() {
+			return [...kept.notes, ...(kept.discarded.length ? [`- Discarded after review: ${kept.discarded.join(", ")}`] : [])];
+		},
+	};
+}
+
+/** The commit a ticket's worktree is at, or null when the workspace cannot say. */
+async function reviewPin(workspace, ticket) {
+	if (typeof workspace.head !== "function") return null;
+	return workspace.head(ticket).catch(() => null);
 }
 
 /**

@@ -156,6 +156,7 @@ export async function readOwner(path) {
 	}
 }
 
+/** Whether a process with this pid is running on this machine (one this user may not signal counts). */
 export function isAlive(pid) {
 	try {
 		process.kill(pid, 0);

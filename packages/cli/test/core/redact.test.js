@@ -23,6 +23,15 @@ test("failureReason makes a path under the repo root repo-relative, the root alo
 	assert.equal(failureReason(new Error("bad /Users/me2/x and /work/repo2/y"), root, { homedir: home }), "bad /Users/me2/x and /work/repo2/y");
 });
 
+test("failureReason leaves a path that only ends like the root or the home directory: it is another directory's", () => {
+	assert.equal(failureReason(new Error("bad /outside/work/repo/x"), root, { homedir: home }), "bad /outside/work/repo/x");
+	assert.equal(failureReason(new Error("bad /mnt/backup/Users/me/notes.md"), root, { homedir: home }), "bad /mnt/backup/Users/me/notes.md");
+	assert.equal(failureReason(new Error("bad ../work/repo/x and a-/work/repo"), root, { homedir: home }), "bad ../work/repo/x and a-/work/repo");
+	// Where a path starts it is still shortened: after a quote, a bracket, a colon, an equals sign, a file URL.
+	assert.equal(failureReason(new Error("open '/work/repo/a' (/work/repo/b) at:/work/repo/c cwd=/work/repo"), root, { homedir: home }), "open 'a' (b) at:c cwd=.");
+	assert.equal(failureReason(new Error("imported from file:///work/repo/src/a.js"), root, { homedir: home }), "imported from file://src/a.js");
+});
+
 test("failureReason matches a home directory given with a trailing slash (HOME=/Users/me/)", () => {
 	const reason = failureReason(new Error("EACCES: permission denied, open '/Users/me/.pi/agent/auth.json'"), root, { homedir: () => "/Users/me/" });
 	assert.equal(reason, "EACCES: permission denied, open '~/.pi/agent/auth.json'");

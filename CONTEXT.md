@@ -111,7 +111,7 @@ A branch that no longer lands because a parallel ticket landed first: it is reba
 _Avoid_: merge clash, collision
 
 **Review shift**:
-One shift in a fresh context on its own tier, judging a ticket's change and ending with a verdict: accept, reopen or follow-up. By default it runs on the unlanded branch, in the ticket's worktree, before anything lands; `review.when: "after-land"` moves it after the landing.
+One shift in a fresh context on its own tier, judging a ticket's change and ending with a verdict: accept, reopen or follow-up. By default it runs on the unlanded branch, in the ticket's worktree, before anything lands; `review.when: "after-land"` moves it after the landing. It judges and changes nothing: before a landing only the commit it was given lands, and only when the verify gate passes on that commit after the verdict.
 _Avoid_: code review, QA pass, checker
 
 **Advisor**:
@@ -169,7 +169,7 @@ A reader's typed mark on a markdown document for an agent to act on: a comment, 
 _Avoid_: review (that is the review shift), review comment, feedback, markup, highlight
 
 **Annotations block**:
-The part of a document that holds its annotations: one block at its end between `<!-- shiftwork:annotations -->` markers, under `## Comments` in a ticket. An agent acts on an item and deletes it; an empty block is deleted.
+The part of a document that holds its annotations: one block at its end between `<!-- shiftwork:annotations -->` markers, under `## Comments` in a ticket. An agent acts on an item and deletes it; an empty block is deleted. The same markers inside a fenced code block are an example of a block, not one.
 _Avoid_: review file, sidecar, comments (those are a ticket's `## Comments`)
 
 **Embedding model**:

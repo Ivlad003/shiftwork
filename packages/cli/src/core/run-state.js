@@ -41,8 +41,12 @@ export function openRunState(root) {
 		});
 	};
 
-	const patchEntry = (pid, patch) =>
+	const patchEntry = (pid, patch, { since } = {}) =>
 		writeLocked(async (all) => {
+			// An announcement (`since`): the runner may have written its own entry already. That entry
+			// is the runner's, workers and counts included; only what the runner does not know is added.
+			const own = since === undefined ? null : all.find((r) => r.pid === pid && r.running && r.startedAt >= since);
+			if (own) patch = patch.logFile === undefined ? {} : { logFile: patch.logFile };
 			// A run that starts sweeps out the runs that are over (finished, or their process gone):
 			// the file holds the runners at work and how the last ones ended, never every run there
 			// ever was — their totals would add up in `summary` for good.
@@ -106,6 +110,16 @@ export function openRunState(root) {
 		/** Merge `patch` into `patch.pid`'s runner entry (this process's by default). Never rejects: a run outlives its bookkeeping. */
 		update(patch) {
 			return enqueue(() => patchEntry(patch.pid ?? process.pid, patch));
+		},
+
+		/**
+		 * Announce the runner `patch.pid` that this process started at `since` (an ISO time taken
+		 * just before the spawn), so it reads as live before its own first write (pi's `/shift run`).
+		 * A runner that was quicker has its entry already: then only `logFile` is added, and its
+		 * workers and counts stay as it wrote them.
+		 */
+		announce(patch, { since }) {
+			return enqueue(() => patchEntry(patch.pid, patch, { since }));
 		},
 
 		/** Merge `patch` into this process's worker entry for `ticket`: one entry per running shift.

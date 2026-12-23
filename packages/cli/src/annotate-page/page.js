@@ -4,7 +4,7 @@
  * it is. Marks are painted with the CSS Custom Highlight API, so the document's DOM is never
  * changed; a browser without it still lists the marks on the right.
  */
-import { findAll, findQuote, lowerSameLength, squash } from "/assets/anchor.js";
+import { findAll, findQuote, lowerSameLength, mergeAnnotations, squash } from "/assets/anchor.js";
 
 const KINDS = {
 	comment: { label: "Comment", key: "c", ask: "Your comment" },
@@ -60,12 +60,13 @@ async function api(method, url, body) {
 		body: body === undefined ? undefined : JSON.stringify(body),
 	});
 	const data = await response.json().catch(() => ({}));
-	if (!response.ok) throw new Error(data.error ?? `${method} ${url}: ${response.status}`);
+	if (!response.ok) throw Object.assign(new Error(data.error ?? `${method} ${url}: ${response.status}`), { status: response.status, data });
 	return data;
 }
 
 function setStatus(text, error = false) {
 	$("status").textContent = text;
+	$("status").title = text; // the bar cuts a long line short
 	$("status").classList.toggle("error", error);
 }
 
@@ -374,26 +375,51 @@ function removeMark(index) {
 
 const locked = () => Boolean(state.doc?.claimedBy);
 
-/* Saving: the whole list goes to the server, which rewrites the document's block. */
+/*
+ * Saving: the whole list goes to the server, which rewrites the document's block. The list names
+ * the version of the annotations it was made from; when the file holds others by now (a second
+ * tab, an agent that deleted an item) the server writes nothing and answers with what is there,
+ * and this list is merged with that and sent again: what either side added stays.
+ */
 
 let saving = Promise.resolve();
 let saves = 0;
+/** Per document, the annotations the server last answered with, and their version. */
+const synced = new Map();
+const MERGE_TRIES = 4;
 
 function save() {
 	const path = state.path;
-	const annotations = state.marks.map((mark) => ({ type: mark.type, lines: shownLines(mark), quote: mark.quote, note: mark.note }));
+	// The list these marks were made from: what is missing from the marks now was removed here.
+	const base = state.doc.annotations;
+	const mine = state.marks.map((mark) => ({ type: mark.type, lines: shownLines(mark), quote: mark.quote, note: mark.note }));
 	const turn = ++saves;
 	setStatus("Saving…");
 	saving = saving.then(async () => {
 		try {
-			const doc = await api("PUT", `/api/doc?path=${encodeURIComponent(path)}`, { annotations });
+			let merged = false;
+			let doc;
+			for (let attempt = 1; ; attempt++) {
+				const theirs = synced.get(path) ?? { version: state.doc.version, annotations: base };
+				const annotations = mergeAnnotations(base, mine, theirs.annotations);
+				try {
+					doc = await api("PUT", `/api/doc?path=${encodeURIComponent(path)}`, { annotations, base: theirs.version });
+					break;
+				} catch (error) {
+					if (!error.data?.conflict || attempt >= MERGE_TRIES) throw error;
+					synced.set(path, { version: error.data.doc.version, annotations: error.data.doc.annotations });
+					merged = true;
+				}
+			}
+			synced.set(path, { version: doc.version, annotations: doc.annotations });
 			setCount(path, doc.annotations.length);
 			// A newer save is on its way: its answer is the one to show.
 			if (turn === saves && path === state.path && state.editing < 0) showDoc(doc, false);
-			if (turn === saves) setStatus("Saved in the document");
+			if (turn === saves) setStatus(merged ? "Saved · merged with another tab's" : "Saved in the document");
 		} catch (error) {
-			setStatus(error.message, true);
-			if (path === state.path) openDoc(path, { keepStatus: true }).catch(() => {});
+			// Nothing was written: the marks stay on the page as the reader left them, to save again.
+			setStatus(error.data?.conflict ? `Not saved: ${error.message}. Your annotations are still here: change one to try again.` : error.message, true);
+			if (path === state.path && !error.data?.conflict) openDoc(path, { keepStatus: true }).catch(() => {});
 		}
 	});
 }
@@ -403,6 +429,7 @@ function save() {
 function showDoc(doc, fresh) {
 	const same = !fresh && state.doc && state.doc.html === doc.html && state.index;
 	state.doc = doc;
+	synced.set(doc.path, { version: doc.version, annotations: doc.annotations });
 	if (!same) {
 		const top = fresh ? 0 : scroller.scrollTop;
 		hidePopover();

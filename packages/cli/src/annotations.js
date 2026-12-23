@@ -7,7 +7,7 @@
  * after it they are the file's own line numbers, whatever was appended behind an earlier block.
  */
 
-import { ELLIPSIS } from "./annotate-page/anchor.js";
+import { collapse, ELLIPSIS, elide, QUOTE_MAX } from "./annotate-page/anchor.js";
 
 /** The annotation types, in the order the page offers them. */
 export const ANNOTATION_TYPES = ["comment", "question", "delete", "verify", "unclear", "replace"];
@@ -28,23 +28,11 @@ const NOTE_REQUIRED = new Set(["comment", "question", "replace"]);
 export const BLOCK_START = "<!-- shiftwork:annotations -->";
 export const BLOCK_END = "<!-- /shiftwork:annotations -->";
 
-export { ELLIPSIS };
-/** A quote longer than this is kept as its first and last `QUOTE_EDGE` characters. */
-export const QUOTE_MAX = 240;
-const QUOTE_EDGE = 110;
+// The quote's shape is shared with the page (anchor.js), which compares annotations by it.
+export { collapse, ELLIPSIS, elide, QUOTE_MAX };
 const NOTE_MAX = 8000;
 
 const ITEM = /^- \*\*([a-z]+)\*\* · (?:L(\d+)(?:[–-](\d+))? · (".*")|document)[ \t]*$/;
-
-/** Whitespace runs as one space, ends trimmed: a quote is always one line. */
-export const collapse = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
-
-/** A quote as the block keeps it: one line, a long one cut to its first and last words. */
-export function elide(quote) {
-	const chars = [...collapse(quote)];
-	if (chars.length <= QUOTE_MAX) return chars.join("");
-	return `${chars.slice(0, QUOTE_EDGE).join("").trimEnd()}${ELLIPSIS}${chars.slice(-QUOTE_EDGE).join("").trimStart()}`;
-}
 
 /**
  * A document as its body and its annotations.
@@ -53,13 +41,15 @@ export function elide(quote) {
  * `annotations` are the block's items in order; `found` says whether a block was there.
  * A block whose end marker is gone ends before the next heading after its own, else at the
  * end of the file, so text appended behind it is never taken for an annotation.
+ * A start marker inside a fenced code block is an example of a block, not one: a document that
+ * shows what the block looks like (the guide) keeps that example as its own text.
  *
  * @param {string} text
  * @returns {{ body: string, annotations: Annotation[], found: boolean }}
  */
 export function splitAnnotations(text) {
 	const source = String(text ?? "").replace(/\r\n/g, "\n");
-	const start = lineIndex(source, BLOCK_START, 0);
+	const start = lineIndex(source, BLOCK_START, 0, fencedRanges(source));
 	if (start === -1) return { body: source, annotations: [], found: false };
 	const inside = start + BLOCK_START.length;
 	let end = lineIndex(source, BLOCK_END, inside);
@@ -76,9 +66,38 @@ export function splitAnnotations(text) {
 	return { body, annotations: parseItems(source.slice(inside, end)), found: true };
 }
 
-/** Index of `marker` where it is a whole line, at or after `from`; -1 without one. */
-function lineIndex(source, marker, from) {
+/**
+ * The fenced code blocks of a markdown text, each as [start, end) offsets: from its opening
+ * fence line to the end of its closing one. A fence that never closes is not one here, though
+ * a renderer shows the rest of the file as code: a block written after it is still the
+ * reader's, and must not be lost to a stray fence above it.
+ */
+function fencedRanges(source) {
+	const ranges = [];
+	let open = null;
+	let at = 0;
+	for (const line of source.split("\n")) {
+		if (open) {
+			if (open.close.test(line)) {
+				ranges.push([open.at, at + line.length]);
+				open = null;
+			}
+		} else {
+			const fence = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*[^`]*$/);
+			if (fence) open = { at, close: new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`) };
+		}
+		at += line.length + 1;
+	}
+	return ranges;
+}
+
+/**
+ * Index of `marker` where it is a whole line, at or after `from`, outside the `skip` ranges;
+ * -1 without one.
+ */
+function lineIndex(source, marker, from, skip = []) {
 	for (let at = source.indexOf(marker, from); at !== -1; at = source.indexOf(marker, at + 1)) {
+		if (skip.some(([start, end]) => at >= start && at < end)) continue;
 		const lineStart = source.lastIndexOf("\n", at - 1) + 1;
 		const lineEnd = source.indexOf("\n", at);
 		const line = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd);

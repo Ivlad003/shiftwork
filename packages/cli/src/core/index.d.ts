@@ -739,6 +739,12 @@ export interface ShiftworkConfig extends Record<string, unknown> {
 	focusInstructions?: string;
 }
 export declare function loadConfig(root: string, userDir?: string): Promise<ShiftworkConfig>;
+/**
+ * The config for a command that only reads the tickets (status, the TUI, graph, pi's `/shift`):
+ * the whole config when it loads, else only the fields that pick the tracker (`tracker`,
+ * `openspec`) as the files give them. Never throws.
+ */
+export declare function loadTrackerConfig(root: string, userDir?: string): Promise<ShiftworkConfig | { tracker?: "scratch" | "openspec"; openspec?: Record<string, unknown> }>;
 export declare function validateConfig(input: Record<string, unknown>): ShiftworkConfig;
 export declare const THINKING_LEVELS: readonly string[];
 /** Short budget-limit names (`tokens`, `cost`, `turns`, `time`, `context`, `stall`) → budget fields. */
@@ -824,6 +830,8 @@ export interface Cooldown {
 }
 
 export declare function formatTicketsTable(tickets: Ticket[]): string;
+/** Ticket numbers in order, part by part: `02` before `10`, an OpenSpec task's `1.2` before `1.10`. For `sort`. */
+export declare function compareTicketNumbers(a: string | number | undefined, b: string | number | undefined): number;
 
 export interface Tracker {
 	list(): Promise<(Ticket & { feature: string })[]>;
@@ -937,6 +945,11 @@ export interface RunStateStore {
 	read(): Promise<RunState | null>;
 	/** Merge `patch` into `patch.pid`'s runner entry (this process's by default). */
 	update(patch: Partial<RunStateRunner> & { pid?: number }): Promise<void>;
+	/**
+	 * Announce the runner `patch.pid` that this process started at `since` (an ISO time taken just
+	 * before the spawn). A runner that has written its own entry since keeps it: only `logFile` is added.
+	 */
+	announce(patch: Partial<RunStateRunner> & { pid: number }, options: { since: string }): Promise<void>;
 	/** Merge `patch` into this process's worker entry for `ticket`. */
 	updateWorker(ticket: { feature?: string; number?: string; dual?: string }, patch: Partial<RunStateWorker>): Promise<void>;
 	/** Remove this process's worker entry for `ticket` once the shift settles. */
@@ -981,6 +994,12 @@ export declare function lockPath(root: string, name?: string): string;
  * taken over at once; a live one is waited for.
  */
 export declare function withLock<T>(root: string, fn: () => T | Promise<T>, options?: { pid?: number; timeoutMs?: number; stepMs?: number; name?: string }): Promise<T>;
+/**
+ * Whether a process with this pid is running on this machine: how a lock, a claim, a runner in
+ * the run state and a job item's owner are judged live. A pid that belongs to another user's
+ * process counts as running.
+ */
+export declare function isAlive(pid: number): boolean;
 
 /** System prompt of a worker shift. */
 export declare const WORKER_PROMPT: string;

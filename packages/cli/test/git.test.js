@@ -545,6 +545,8 @@ function scriptedBackend(steps) {
 			shifts.push(request);
 			for (const rel of step.remove ?? []) await rm(join(request.cwd, rel));
 			for (const [rel, content] of Object.entries(step.files ?? {})) await writeFile(join(request.cwd, rel), content);
+			// What an agent does with git in its shift: each entry is one `git` command's arguments.
+			for (const args of step.git ?? []) git(request.cwd, ...args);
 			const events = [{ type: "turn", usage: { input: 10, output: 5, totalTokens: 15 }, costUsd: 0 }, ...(step.text ? [{ type: "text", text: step.text }] : []), { type: "end", stopReason: "stop" }];
 			return {
 				capabilities: { inPlaceHandoff: false },
@@ -1519,3 +1521,85 @@ test("rootStatus lists a changed root file and an untracked one, leaving .scratc
 	assert.deepEqual((await ws.rootStatus({ scratch: true })).sort(), [".scratch/f/issues/01-a.md", "README.md", "new.txt"]);
 	assert.deepEqual((await ws.rootStatus({ scratch: false })).sort(), ["README.md", "new.txt"]);
 });
+
+const reviewedConfig = () =>
+	validateConfig({
+		defaultType: "code",
+		thinking: "low",
+		maxAttempts: 2,
+		routing: { code: { tier: "standard" } },
+		tiers: { standard: { chain: ["fake/m1"], thinking: "low" }, premium: { chain: ["fake/r1"], thinking: "high" } },
+		review: { enabled: true, tier: "premium" },
+	});
+
+const accept = (reason) => `<shiftwork:review verdict="accept" reason="${reason}"/>`;
+
+/** A gate over `result.txt`: it must hold `right`. */
+async function resultGate(commands, cwd) {
+	const text = await readFile(join(cwd, "result.txt"), "utf8").catch(() => "");
+	const results = commands.map((cmd) => (text === "right\n" ? { cmd, code: 0, outputTail: "" } : { cmd, code: 9, outputTail: `result.txt holds ${JSON.stringify(text)}` }));
+	return { ok: results.every((r) => r.code === 0), results };
+}
+
+test("a before-land review that accepts over a red gate lands nothing: main is as it was, the branch is kept", async () => {
+	const root = await advisedRepo({ verify: "sh check.sh", files: { "README.md": "hello\n" } });
+	const backend = scriptedBackend([{ files: { "result.txt": "right\n" } }, { text: accept("looks right") }]);
+	const ws = createGitWorkspace({ dir: `${root}-worktrees`, root });
+	// Green for the shift's own gate, red when it runs again after the review.
+	let runs = 0;
+	const gate = async (commands) => (++runs === 1 ? { ok: true, results: commands.map((cmd) => ({ cmd, code: 0, outputTail: "" })) } : { ok: false, results: commands.map((cmd) => ({ cmd, code: 8, outputTail: "boom" })) });
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: gate, config: reviewedConfig(), workspace: ws });
+
+	assert.deepEqual(summary.resolved, []);
+	assert.deepEqual(summary.needsInfo.map((t) => t.reason), ["verify gate failed after the review at `sh check.sh` (exit 8); the branch is kept"]);
+	assert.equal(git(root, "log", "--format=%s", "main"), "init", "nothing landed");
+	assert.equal(existsSync(join(root, "result.txt")), false);
+	assert.match(git(root, "branch", "--list", "shiftwork/f-01"), /shiftwork\/f-01/, "the branch is kept");
+	const text = await readFile(join(root, ".scratch", "f", "issues", "01-a.md"), "utf8");
+	assert.match(text, /\*\*Status:\*\* needs-info/);
+	assert.match(text, /- Verdict: accept — looks right[\s\S]*- Verify: failed at `sh check\.sh` \(exit 8\)/);
+	assert.match(text, /- Not landed: verify gate failed after the review at `sh check\.sh` \(exit 8\)\n- Branch kept: shiftwork\/f-01/);
+	assert.doesNotMatch(text, /- Landed:/);
+});
+
+test("a commit the reviewer made during a before-land review does not land: the branch goes back to the reviewed commit, and the gate judges that", async () => {
+	const root = await advisedRepo({ verify: "sh check.sh", files: { "README.md": "hello\n" } });
+	const backend = scriptedBackend([
+		{ files: { "result.txt": "right\n" } },
+		// The reviewer breaks the result, commits that on the ticket's branch, leaves a stray, and accepts.
+		{ files: { "result.txt": "wrong\n", "stray.txt": "x\n" }, git: [["add", "result.txt"], ["commit", "-q", "--no-verify", "-m", "review edit"]], text: accept("fine") },
+	]);
+	const ws = createGitWorkspace({ dir: `${root}-worktrees`, root });
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: resultGate, config: reviewedConfig(), workspace: ws });
+
+	assert.deepEqual(summary.needsInfo, []);
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
+	assert.equal(await readFile(join(root, "result.txt"), "utf8"), "right\n", "main holds the shift's work");
+	assert.doesNotMatch(git(root, "log", "--format=%s", "main"), /review edit/, "the reviewer's commit is not in main");
+	assert.equal(existsSync(join(root, "stray.txt")), false);
+	assert.equal((await resultGate(["sh check.sh"], root)).ok, true, "the gate passes on main");
+	const text = await readFile(join(root, ".scratch", "f", "issues", "01-a.md"), "utf8");
+	assert.match(text, /- Verify: passed/, "the gate ran on the reviewed commit, not on the reviewer's");
+	assert.match(text, /- Review moved the branch: put back at the reviewed commit [0-9a-f]{7}\n- Discarded after review: result\.txt, stray\.txt\n- Landed: /);
+});
+
+test("a reviewer that leaves the ticket's worktree on another branch does not land that branch", async () => {
+	const root = await advisedRepo({ verify: "sh check.sh", files: { "README.md": "hello\n" } });
+	const backend = scriptedBackend([
+		{ files: { "result.txt": "right\n" } },
+		{ git: [["checkout", "-q", "-b", "reviewer/own"]], files: { "result.txt": "wrong\n" }, text: accept("fine") },
+	]);
+	// The scripted step writes its files before its git commands: the edit is uncommitted, on the reviewer's branch.
+	const ws = createGitWorkspace({ dir: `${root}-worktrees`, root });
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: resultGate, config: reviewedConfig(), workspace: ws });
+
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01"]);
+	assert.equal(await readFile(join(root, "result.txt"), "utf8"), "right\n");
+	const text = await readFile(join(root, ".scratch", "f", "issues", "01-a.md"), "utf8");
+	assert.match(text, /- Review moved the branch: put back at the reviewed commit/);
+	assert.match(text, /- Discarded after review: result\.txt/);
+});
+

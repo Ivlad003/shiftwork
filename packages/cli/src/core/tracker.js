@@ -7,12 +7,25 @@ import { isAlive, readOwner, takeClaim, withLock } from "./lock.js";
 const TABLE_START = "<!-- shiftwork:tickets:start -->";
 const TABLE_END = "<!-- shiftwork:tickets:end -->";
 
+/**
+ * Ticket numbers in order, part by part: `02` before `10`, and an OpenSpec task's `1.2` before
+ * `1.10` (as numbers they would be 1.2 and 1.1). For `sort`.
+ */
+export function compareTicketNumbers(a, b) {
+	const [x, y] = [String(a ?? "").split("."), String(b ?? "").split(".")];
+	for (let i = 0; i < Math.max(x.length, y.length); i++) {
+		const diff = Number(x[i] ?? -1) - Number(y[i] ?? -1);
+		if (diff) return diff;
+	}
+	return 0;
+}
+
 /** Markdown table of tickets: NN · title · status · last route. */
 export function formatTicketsTable(tickets) {
 	const header = "| NN | title | status | last route |";
 	const sep = "| -- | ----- | ------ | ---------- |";
 	const rows = [...tickets]
-		.sort((a, b) => Number(a.number) - Number(b.number) || String(a.title ?? "").localeCompare(String(b.title ?? "")))
+		.sort((a, b) => compareTicketNumbers(a.number, b.number) || String(a.title ?? "").localeCompare(String(b.title ?? "")))
 		.map((t) => `| ${t.number ?? ""} | ${cell(t.title)} | ${cell(t.status)} | ${cell(t.lastRoute)} |`);
 	return [header, sep, ...rows].join("\n");
 }

@@ -55,7 +55,9 @@ function withoutLocalPaths(text, root, home) {
 		// `resolve` drops trailing slashes but keeps the filesystem root, which is no directory to hide.
 		if (!dir || dir === sep) continue;
 		const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const at = new RegExp(`${escaped}(?:(${sep === "\\" ? "\\\\" : "/"})|(?![\\p{L}\\p{N}_.-]))`, "gu");
+		// Only where the directory's own path starts: `/work/repo` inside `/outside/work/repo/x` is the
+		// tail of another directory's name, and cutting it there would leave a path that is nowhere.
+		const at = new RegExp(`(?<![\\p{L}\\p{N}_.~-])${escaped}(?:(${sep === "\\" ? "\\\\" : "/"})|(?![\\p{L}\\p{N}_.-]))`, "gu");
 		out = out.replace(at, (_, slash) => (slash ? (short === "." ? "" : `${short}/`) : short));
 	}
 	return out;

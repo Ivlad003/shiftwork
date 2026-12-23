@@ -3,8 +3,19 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { formatTicketsTable, LIMIT_NAMES, loadConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, VERSION, workerLabel } from "../src/core/index.js";
+import { detectTracker, formatTicketsTable, LIMIT_NAMES, loadConfig, loadTrackerConfig, openCooldowns, openRepoTracker, openRunState, runFrontier, shiftworkPath, VERSION, workerLabel } from "../src/core/index.js";
 import { ensureShiftworkOnPath } from "../src/cli-path.js";
+
+// A reader that has what it wants and closes the pipe (`shiftwork status | head -1`) ends the
+// command early, and that is not an error: exit quietly with code 0, whatever the command.
+// Any other stream error stays what it was without this listener: thrown, unless something else
+// is listening for it.
+for (const stream of [process.stdout, process.stderr]) {
+	stream.on("error", (error) => {
+		if (error?.code === "EPIPE") process.exit(0);
+		if (stream.listenerCount("error") === 1) throw error;
+	});
+}
 
 ensureShiftworkOnPath();
 
@@ -226,7 +237,11 @@ async function status(argv) {
 		options: { dir: { type: "string" } },
 	});
 	const dir = values.dir ?? positionals[0] ?? process.cwd();
-	const tracker = await openRepoTracker(dir);
+	// The tracker the runner works (`run` opens it the same way), so the list and the frontier
+	// are the runner's. A config that does not load (no model yet, a bad field) is the run's to
+	// report: its `tracker` choice is still read.
+	const config = await loadTrackerConfig(dir, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+	const tracker = await openRepoTracker(dir, config);
 	const tickets = await tracker.list();
 	const frontier = await tracker.frontier();
 	// Key tickets by feature/number: OpenSpec tasks of one change share a tasks.md path.
@@ -235,7 +250,7 @@ async function status(argv) {
 	const claims = await tracker.activeClaims();
 
 	if (tickets.length === 0) {
-		console.log("No tickets found in .scratch/<feature>/issues/*.md");
+		console.log(`No tickets found in ${(await detectTracker(dir, config)) === "openspec" ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md"}`);
 	} else {
 		for (const t of tickets) {
 			const mark = ready.has(keyOf(t)) ? "→" : " ";

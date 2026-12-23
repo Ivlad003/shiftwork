@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { parseTicket } from "../src/core/index.js";
 
@@ -99,6 +100,48 @@ test("a block that lost its end marker ends before the next heading, so later te
 test("a marker quoted inside a line is not a block", () => {
 	const text = `# T\n\nThe block starts with \`${BLOCK_START}\` on its own line.\n`;
 	assert.equal(splitAnnotations(text).found, false);
+});
+
+/** A document that shows what a block looks like, in a fenced example. */
+const exampleDoc = (fence = "```") =>
+	["# Guide", "", "The block looks like this:", "", `${fence}markdown`, BLOCK_START, "## Annotations", "", '- **delete** · L5–6 · "old words here"', "- **comment** · document", "  > An example note.", BLOCK_END, fence, "", "Text after the example."].join("\n") + "\n";
+
+test("a block shown in a fenced code example is the document's text, not its annotations", () => {
+	for (const fence of ["```", "~~~", "````"]) {
+		const text = exampleDoc(fence);
+		assert.deepEqual(splitAnnotations(text), { body: text, annotations: [], found: false }, fence);
+		assert.equal(applyAnnotations(text, []), text, "nothing to remove: the example stays");
+	}
+});
+
+test("adding a real annotation to a document with a fenced example, then removing it, leaves the example as it was", () => {
+	const text = exampleDoc();
+	const note = { type: "question", lines: [3, 3], quote: "The block looks like this", note: "Which block?" };
+
+	const annotated = applyAnnotations(text, [note]);
+
+	assert.ok(annotated.startsWith(text), "the example and the text around it are unchanged");
+	assert.deepEqual(splitAnnotations(annotated).annotations, [note], "only the real block is read");
+	assert.equal(splitAnnotations(annotated).body.trimEnd(), text.trimEnd(), "the body is the document with its example, without the real block");
+	assert.equal(applyAnnotations(annotated, []), text, "removing the last real annotation restores the file byte for byte");
+});
+
+test("the guides, which show a block as an example, are ordinary documents: no annotations, and a real one comes and goes around the example", async () => {
+	for (const name of ["guide.md", "guide.uk.md"]) {
+		const text = await readFile(new URL(`../../../docs/${name}`, import.meta.url), "utf8");
+		assert.ok(text.includes(BLOCK_START), `${name} shows the block`);
+		assert.deepEqual([splitAnnotations(text).found, splitAnnotations(text).annotations], [false, []], name);
+
+		const annotated = applyAnnotations(text, [question]);
+		assert.ok(annotated.startsWith(text), `${name}: nothing above the real block changed`);
+		assert.deepEqual(splitAnnotations(annotated).annotations, [question], name);
+		assert.equal(applyAnnotations(annotated, []), text, `${name}: removing it restores the file`);
+	}
+});
+
+test("a fence that never closes hides no block: the reader's annotations after it are still read", () => {
+	const text = `# T\n\n\`\`\`js\nconst a = 1;\n\n${formatBlock([question])}\n`;
+	assert.deepEqual(splitAnnotations(text).annotations, [question]);
 });
 
 test("notes keep their lines, blank ones included, and cannot close the block", () => {

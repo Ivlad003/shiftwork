@@ -277,3 +277,31 @@ test("a run that starts sweeps out the runs that are over: summary is not every 
 	assert.deepEqual(read.runners.map((r) => r.pid), [process.pid]);
 	assert.deepEqual(read.summary, { resolved: 1, needsInfo: 0, reopened: 0 });
 });
+
+test("announcing a runner that already wrote its own entry adds only the log file: its workers stay", async () => {
+	const root = await makeRepo({});
+	const state = openRunState(root);
+	const since = new Date(Date.now() - 1000).toISOString();
+	// The runner (here: this process) was quicker than the process that started it.
+	await state.update({ running: true, startedAt: new Date().toISOString(), summary: { resolved: 1, needsInfo: 0 } });
+	await state.updateWorker({ feature: "f", number: "01" }, { ticket: { feature: "f", number: "01" }, shift: 1 });
+
+	await state.announce({ pid: process.pid, running: true, startedAt: new Date().toISOString(), workers: [], summary: { resolved: 0, needsInfo: 0 }, logFile: "logs/runner.log" }, { since });
+
+	const read = await state.read();
+	assert.equal(read.workers.length, 1, "the runner's worker is not wiped");
+	assert.equal(read.summary.resolved, 1);
+	assert.equal(read.logFile, "logs/runner.log");
+
+	// A runner that has written nothing yet is announced whole; so is one whose entry is an older run's.
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+	try {
+		await state.update({ pid: child.pid, running: true, startedAt: "2020-01-01T00:00:00.000Z", workers: [{ ticket: { feature: "old", number: "09" } }] });
+		await state.announce({ pid: child.pid, running: true, startedAt: new Date().toISOString(), workers: [], logFile: "logs/new.log" }, { since });
+		const entry = (await state.read()).runners.find((r) => r.pid === child.pid);
+		assert.deepEqual([entry.workers, entry.logFile], [[], "logs/new.log"]);
+	} finally {
+		child.kill();
+	}
+});
+

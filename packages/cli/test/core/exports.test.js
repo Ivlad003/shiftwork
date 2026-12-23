@@ -31,7 +31,11 @@ test("every name index.js exports is declared in index.d.ts", async () => {
 	assert.deepEqual(missing, []);
 });
 
-/** The typescript package when something in the workspace already installed it; never a dependency. */
+/**
+ * The TypeScript compiler: a dev dependency of the workspace, pinned to one version in the root
+ * package.json so the check means the same on every machine and in CI. Null in an install
+ * without dev dependencies (`npm ci --omit=dev`), where the check is skipped.
+ */
 function findTypeScript() {
 	try {
 		return createRequire(import.meta.url).resolve("typescript/bin/tsc");
@@ -43,5 +47,11 @@ function findTypeScript() {
 const tsc = findTypeScript();
 
 test("index.d.ts type-checks", { skip: tsc ? false : "typescript is not installed" }, () => {
-	execFileSync(process.execPath, [tsc, "--noEmit", "--strict", dts], { stdio: "pipe" });
+	// The target is said outright: the compiler's default one has no Set or Iterable, and the
+	// declarations are for Node >= 22 (ES2022, Node's own module resolution).
+	try {
+		execFileSync(process.execPath, [tsc, "--noEmit", "--strict", "--target", "ES2022", "--module", "NodeNext", dts], { stdio: "pipe" });
+	} catch (error) {
+		assert.fail(`tsc: ${error.stdout?.toString() || error.message}`);
+	}
 });

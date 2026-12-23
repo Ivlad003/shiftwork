@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,7 @@ import { loadTickets, openTracker } from "../src/core/index.js";
 import { annotate, resolveTarget } from "../src/annotate.js";
 import { collectAnnotations, listMarkdown, plainLine, readDoc, resolveDoc, saveAnnotations, searchMarkdown, searchText } from "../src/annotate-docs.js";
 import { openBrowser, startAnnotateServer } from "../src/annotate-server.js";
+import { mergeAnnotations } from "../src/annotate-page/anchor.js";
 import { BLOCK_START } from "../src/annotations.js";
 import { createTuiControls, openAnnotatePage, reduceKey } from "../src/tui-controls.js";
 
@@ -104,6 +105,100 @@ test("saveAnnotations writes the block into the document, and readDoc gives it b
 	// An empty list removes the block.
 	await saveAnnotations(root, ".scratch/demo/spec.md", []);
 	assert.equal(await read(root, ".scratch/demo/spec.md"), SPEC);
+});
+
+const GUIDE = "docs/guide.md";
+const first = { type: "comment", lines: [3, 3], quote: "Run shiftwork run.", note: "From the first tab." };
+const second = { type: "question", lines: [5, 5], quote: "The verify gate decides.", note: "From the second tab?" };
+
+test("a save made from a list the file no longer holds is refused and writes nothing; merged with what is there, it keeps both", async () => {
+	const root = await repo();
+	// Two tabs open the document and read the same annotations (none).
+	const [tabA, tabB] = [await readDoc(root, GUIDE), await readDoc(root, GUIDE)];
+	assert.equal(tabA.version, tabB.version);
+
+	const afterA = await saveAnnotations(root, GUIDE, [first], { base: tabA.version });
+	assert.notEqual(afterA.version, tabA.version, "the version follows the annotations");
+	const text = await read(root, GUIDE);
+
+	const conflict = await saveAnnotations(root, GUIDE, [second], { base: tabB.version }).catch((error) => error);
+	assert.equal(conflict.status, 409);
+	assert.match(conflict.message, /the annotations in the file changed since this page read them: nothing was written/);
+	assert.equal(conflict.data.conflict, true);
+	assert.deepEqual(conflict.data.doc.annotations, [first], "the refusal carries what the file holds");
+	assert.equal(await read(root, GUIDE), text, "the first tab's annotation is untouched");
+
+	// What the page does next: its list merged with the file's, sent with the file's version.
+	const merged = mergeAnnotations(tabB.annotations, [second], conflict.data.doc.annotations);
+	const saved = await saveAnnotations(root, GUIDE, merged, { base: conflict.data.doc.version });
+	assert.deepEqual(saved.annotations, [first, second]);
+});
+
+test("two saves from the same list at once: one is written, the other is refused", async () => {
+	const root = await repo();
+	const { version } = await readDoc(root, GUIDE);
+
+	const results = await Promise.allSettled([saveAnnotations(root, GUIDE, [first], { base: version }), saveAnnotations(root, GUIDE, [second], { base: version })]);
+
+	assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+	assert.equal(results.find((r) => r.status === "rejected").reason.status, 409);
+	assert.deepEqual((await readDoc(root, GUIDE)).annotations, results.find((r) => r.status === "fulfilled").value.annotations);
+	assert.deepEqual((await readdir(join(root, "docs"))).sort(), ["guide.md"], "no temporary file is left behind");
+});
+
+test("text written around the annotations since the page read them is no conflict; a save without a version replaces the list", async () => {
+	const root = await repo();
+	const { version } = await saveAnnotations(root, GUIDE, [first]);
+	// An agent edits the document's text: the annotations are the ones the page read.
+	await writeFile(join(root, GUIDE), (await read(root, GUIDE)).replace("# Guide", "# The guide"));
+
+	const saved = await saveAnnotations(root, GUIDE, [first, second], { base: version });
+	assert.deepEqual(saved.annotations, [first, second]);
+	assert.match(await read(root, GUIDE), /^# The guide\n/);
+
+	assert.deepEqual((await saveAnnotations(root, GUIDE, [second])).annotations, [second]);
+});
+
+test("mergeAnnotations: both sides' additions stay, a removal on either side holds, an edit on both keeps both wordings", () => {
+	const a = { type: "comment", lines: [1, 1], quote: "one", note: "a" };
+	const b = { type: "comment", lines: [4, 4], quote: "four", note: "b" };
+	const c = { type: "delete", lines: [2, 2], quote: "two", note: "" };
+	const note = { type: "comment", lines: null, quote: "", note: "whole document" };
+	assert.deepEqual(mergeAnnotations([a], [a, b], [a, c]), [a, c, b], "in document order");
+	assert.deepEqual(mergeAnnotations([a, b], [b], [a, b, c]), [c, b], "removed here");
+	assert.deepEqual(mergeAnnotations([a, b], [a, b, c], [b]), [c, b], "removed there (an agent acted on it)");
+	assert.deepEqual(mergeAnnotations([a], [a, note], [a, b]), [a, b, note], "a note on the whole document comes last");
+	const [mineEdit, theirEdit] = [{ ...a, note: "mine" }, { ...a, note: "theirs" }];
+	assert.deepEqual(mergeAnnotations([a], [mineEdit], [theirEdit]), [theirEdit, mineEdit]);
+	// The same annotation on both sides, lines moved and the quote not yet cut on one of them, is one.
+	const long = "word ".repeat(80).trim();
+	const stored = { type: "verify", lines: [9, 12], quote: `${"word ".repeat(22).trim()} … ${"word ".repeat(22).trim()}`, note: "" };
+	assert.deepEqual(mergeAnnotations([], [{ type: "verify", lines: [7, 10], quote: long, note: "" }], [stored]), [stored]);
+});
+
+test("annotations that would make the file too large to open again are refused before anything is written", async () => {
+	const root = await repo();
+	const path = "docs/big.md";
+	const body = `# Big\n\n${"x".repeat(79)}\n`.padEnd(2 * 1024 * 1024 - 1500, "y\n");
+	await writeFile(join(root, path), body);
+	const big = { type: "comment", lines: [3, 3], quote: "x".repeat(79), note: "n".repeat(2000) };
+
+	await assert.rejects(saveAnnotations(root, path, [big]), { status: 413, message: /docs\/big\.md: with these annotations the file would be larger than 2 MB: nothing was written/ });
+
+	assert.equal(await read(root, path), body, "the file is as it was");
+	assert.deepEqual((await readDoc(root, path)).annotations, [], "and still opens");
+	assert.deepEqual((await readdir(join(root, "docs"))).sort(), ["big.md", "guide.md"]);
+	// A short note still fits.
+	assert.equal((await saveAnnotations(root, path, [{ ...big, note: "ok" }])).annotations.length, 1);
+});
+
+test("a save keeps the file's permissions: a private file stays private", { skip: process.platform === "win32" }, async () => {
+	const root = await repo();
+	for (const mode of [0o600, 0o640, 0o444 | 0o200]) {
+		await chmod(join(root, GUIDE), mode);
+		await saveAnnotations(root, GUIDE, [{ ...first, note: `mode ${mode.toString(8)}` }]);
+		assert.equal(((await stat(join(root, GUIDE))).mode & 0o777).toString(8), mode.toString(8));
+	}
 });
 
 test("a ticket's annotations go under ## Comments; the tracker reads the ticket as before", async () => {
@@ -223,6 +318,16 @@ test("the server serves the page and the API to its own address only", async () 
 		assert.deepEqual((await ok.json()).annotations, annotations);
 		assert.deepEqual(saved, ["docs/guide.md"]);
 		assert.match(await read(root, "docs/guide.md"), /- \*\*replace\*\* · L3 · "Run shiftwork run\."\n {2}> Run `npx shiftwork run`\./);
+
+		// A list made from annotations the file no longer holds is refused, with what the file holds now.
+		const stale = await put(JSON.stringify({ annotations: [], base: "0000000000000000" }));
+		assert.equal(stale.status, 409);
+		const refusal = await stale.json();
+		assert.equal(refusal.conflict, true);
+		assert.match(refusal.error, /changed since this page read them/);
+		assert.deepEqual(refusal.doc.annotations, annotations);
+		assert.equal((await put(JSON.stringify({ annotations, base: refusal.doc.version }))).status, 200);
+		saved.pop();
 
 		// A form or text post cannot write, and neither can a bad body or a bad annotation.
 		assert.equal((await put(JSON.stringify({ annotations: [] }), { "Content-Type": "text/plain" })).status, 415);

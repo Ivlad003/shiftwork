@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openRunState, READY, RESOLVED } from "./core/index.js";
 import { collectDryRunLines } from "./dry-run.js";
@@ -764,7 +764,9 @@ function pauseKey(state, dashboard) {
 
 /**
  * `a`: open the document under the Queue or Resolved cursor in the annotate page (`shiftwork
- * annotate`): a ticket row's ticket file, a feature row's `spec.md`; on the Files tab, the file
+ * annotate`): a ticket row's ticket file, a feature row's `spec.md` (with the OpenSpec tracker,
+ * `dashboard.tracker`: the change's `tasks.md` and `proposal.md`, the files a person writes,
+ * not the runner's own `.shiftwork.md`); on the Files tab, the file
  * under the cursor (a search's place: at its line). Emits { type: "annotate", path, line }; the
  * executor starts the page's server once per TUI and opens the browser on the file. The other
  * tabs have no document under the cursor.
@@ -781,12 +783,16 @@ function annotateKey(state, dashboard) {
 	}
 	const row = actedRow(norm, dashboard);
 	if (!row?.feature) return { state: { ...norm, notice: "annotate: nothing under the cursor" }, effects: [] };
+	const openspec = dashboard?.tracker === "openspec";
 	if (row.kind !== "ticket") {
-		return { state: { ...norm, notice: `opening ${row.feature}'s spec…` }, effects: [{ type: "annotate", path: join(".scratch", row.feature, "spec.md") }] };
+		const path = openspec ? join("openspec", "changes", row.feature, "proposal.md") : join(".scratch", row.feature, "spec.md");
+		return { state: { ...norm, notice: `opening ${row.feature}'s ${openspec ? "proposal" : "spec"}…` }, effects: [{ type: "annotate", path }] };
 	}
 	const ticket = (dashboard?.tickets ?? []).find((t) => t.feature === row.feature && t.number === row.number);
 	if (!ticket?.path) return { state: { ...norm, notice: `annotate: ${row.feature}/${row.number} has no file` }, effects: [] };
-	return { state: { ...norm, notice: `opening ${row.feature}/${row.number}…` }, effects: [{ type: "annotate", path: ticket.path }] };
+	// An OpenSpec task's `path` is the runner's state file; the task itself is a line of the change's tasks.md.
+	const path = openspec ? join(dirname(ticket.path), "tasks.md") : ticket.path;
+	return { state: { ...norm, notice: `opening ${row.feature}/${row.number}…` }, effects: [{ type: "annotate", path }] };
 }
 
 /**

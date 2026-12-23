@@ -18,14 +18,18 @@ after(async () => {
 	for (const client of clients) await client.stop().catch(() => {});
 });
 
-/** A real pi in RPC mode with the extension loaded, in a fresh repo root. */
-async function startPi({ env = {}, tickets = {} } = {}) {
+/** A real pi in RPC mode with the extension loaded, in a fresh repo root. `files` are written from the root as they are. */
+async function startPi({ env = {}, tickets = {}, files = {} } = {}) {
 	const cwd = await mkdtemp(join(tmpdir(), "sw-pi-ext-"));
 	const agentDir = await mkdtemp(join(tmpdir(), "sw-pi-home-"));
 	for (const [rel, body] of Object.entries(tickets)) {
 		const [feature, file] = rel.split("/");
 		await mkdir(join(cwd, ".scratch", feature, "issues"), { recursive: true });
 		await writeFile(join(cwd, ".scratch", feature, "issues", file), body);
+	}
+	for (const [rel, body] of Object.entries(files)) {
+		await mkdir(dirname(join(cwd, rel)), { recursive: true });
+		await writeFile(join(cwd, rel), body);
 	}
 	const client = new RpcClient({
 		cliPath: piCli,
@@ -77,6 +81,52 @@ test("/shift answers with the frontier of ready tickets", { timeout: 90_000 }, a
 
 	assert.match(notify.message, /1 ready of 2/);
 	assert.match(notify.message, /demo\/07 Widget ticket/);
+});
+
+// Audit finding 7: /shift reads the tracker the runner works, in each of the three layouts.
+const OPENSPEC_CHANGE = {
+	"openspec/changes/refund/proposal.md": "# Refund\n\n## Why\n\nCustomers ask for their money back.\n",
+	"openspec/changes/refund/tasks.md": "## 1. Refunds\n\n- [ ] 1.1 Add the refund endpoint\n- [ ] 1.2 Wire the refund button\n",
+};
+
+test("/shift lists the OpenSpec tasks when the repo has only openspec/changes", { timeout: 90_000 }, async () => {
+	const { client, ui } = await startPi({ files: OPENSPEC_CHANGE });
+
+	assert.equal(await client.prompt("/shift"), "handled");
+	const notify = await waitFor(() => ui.find((r) => r.method === "notify"));
+
+	assert.match(notify.message, /1 ready of 2/);
+	assert.match(notify.message, /→ refund\/1\.1 Add the refund endpoint/);
+	assert.doesNotMatch(notify.message, /no tickets/);
+});
+
+test('/shift lists the OpenSpec tasks when the repo has .scratch too and the config says "tracker": "openspec"', { timeout: 90_000 }, async () => {
+	const { client, ui } = await startPi({
+		tickets: { "legacy/01-old.md": "# 01: Legacy ticket\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n" },
+		files: { ...OPENSPEC_CHANGE, ".shiftwork/shiftwork.json": JSON.stringify({ model: "fake/m1", tracker: "openspec" }) },
+	});
+
+	assert.equal(await client.prompt("/shift"), "handled");
+	const notify = await waitFor(() => ui.find((r) => r.method === "notify"));
+
+	assert.match(notify.message, /1 ready of 2/);
+	assert.match(notify.message, /→ refund\/1\.1 Add the refund endpoint/);
+	assert.doesNotMatch(notify.message, /legacy/);
+});
+
+test("/shift counts a claimed ticket whose runner is gone as ready, as the runner does", { timeout: 90_000 }, async () => {
+	const { client, ui } = await startPi({
+		tickets: {
+			"demo/07-widget.md": "# 07: Widget ticket\n\n**Blocked by:** None\n\n**Status:** claimed\n",
+			"demo/08-later.md": "# 08: Later ticket\n\n**Blocked by:** 07\n\n**Status:** ready-for-agent\n",
+		},
+	});
+
+	assert.equal(await client.prompt("/shift"), "handled");
+	const notify = await waitFor(() => ui.find((r) => r.method === "notify"));
+
+	assert.match(notify.message, /1 ready of 2/);
+	assert.match(notify.message, /→ demo\/07 Widget ticket/);
 });
 
 test("/shift stop writes the STOP file", { timeout: 90_000 }, async () => {

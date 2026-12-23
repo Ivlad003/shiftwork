@@ -183,6 +183,42 @@ test("a search does not wait for the embedding, and a failing model leaves the s
 	await failing.close();
 });
 
+test("a first search whose documents finish embedding while its query is out answers with their meaning, not an empty ready", async () => {
+	const root = await repo();
+	const env = { SHIFTWORK_CACHE_DIR: await mkdtemp(join(tmpdir(), "sw-cache-")) };
+	const model = fakeModel();
+	const query = "how expensive, what can it spend";
+	let docs;
+	// The query's vector comes back only once every document has its own.
+	const fetch = async (url, init) => {
+		if (JSON.parse(init.body).input.includes(query)) await docs.settled();
+		return model.fetch(url, init);
+	};
+	docs = createDocSearch(root, { embeddings: CONFIG, fetch, env });
+
+	const found = await docs.search(query);
+
+	assert.deepEqual(found.semantic, { state: "ready", model: "test-embed", done: 5, total: 5 });
+	assert.deepEqual([found.hits[0]?.path, found.hits[0]?.by], ["docs/limits.md", "meaning"], "ready means the meaning was searched");
+	await docs.close();
+});
+
+test("a search by words gives as many places as were asked for, past fifty", async () => {
+	const files = Object.fromEntries(Array.from({ length: 62 }, (_, i) => [`notes/n${String(i).padStart(2, "0")}.md`, `# Note ${i}\n\nThe zebra crossing number ${i}.\n`]));
+	const root = await repo(files);
+	const docs = createDocSearch(root);
+
+	assert.equal((await docs.search("zebra", { limit: 62 })).hits.length, 62);
+	assert.equal((await docs.search("zebra", { limit: 62, under: "notes" })).hits.length, 62);
+	assert.equal((await docs.search("zebra", { limit: 100 })).hits.length, 62, "no more than there are");
+	assert.equal((await docs.search("zebra")).hits.length, 12, "the default is unchanged");
+	await docs.close();
+
+	const lines = [];
+	await annotate(["--search", "zebra", "--limit", "62", "--json", "--dir", root], { out: (text) => lines.push(text), err: () => {}, embeddings: null });
+	assert.equal(JSON.parse(lines[0]).hits.length, 62);
+});
+
 test("embeddingsConfig reads the config's block and the environment over it", () => {
 	assert.equal(embeddingsConfig(undefined, {}), null);
 	assert.equal(embeddingsConfig(false, { SHIFTWORK_EMBEDDINGS_URL: "http://x/v1", SHIFTWORK_EMBEDDINGS_MODEL: "m" }), null);

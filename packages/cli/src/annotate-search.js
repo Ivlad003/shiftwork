@@ -131,11 +131,14 @@ export function createDocSearch(root, { embeddings = null, fetch: request = fetc
 		await writeVectors(cache, embeddings, new Map([...vectors].filter(([key]) => live.has(key)))).catch(() => {});
 	}
 
-	/** @returns {SemanticStatus} */
-	function status() {
+	/**
+	 * How far the embedding is, for the chunks `of` (a search's own, or those there are now).
+	 * @returns {SemanticStatus}
+	 */
+	function status(of = keys) {
 		if (!embeddings) return { state: "off" };
-		const total = keys.length;
-		const done = vectors ? keys.filter((key) => vectors.has(key)).length : 0;
+		const total = of.length;
+		const done = vectors ? of.filter((key) => vectors.has(key)).length : 0;
 		const base = { model: embeddings.model, done, total };
 		if (failure && !job) return { state: "error", ...base, error: failure.message };
 		return { state: job || done < total ? "indexing" : "ready", ...base };
@@ -169,11 +172,13 @@ export function createDocSearch(root, { embeddings = null, fetch: request = fetc
 			const docs = index;
 			const docKeys = keys;
 			const text = String(query ?? "").trim();
-			if (!text) return { hits: [], corrected: null, semantic: status() };
+			if (!text) return { hits: [], corrected: null, semantic: status(docKeys) };
 			const prefix = String(under).replace(/^\.\/+/, "").replace(/\/+$/, "");
 			const inside = ({ index: at }) => !prefix || docs.chunks[at].path === prefix || docs.chunks[at].path.startsWith(`${prefix}/`);
-			const lexical = searchIndex(docs, text, { limit: prefix ? Infinity : 50 });
-			lexical.hits = lexical.hits.filter(inside).slice(0, 50);
+			// Enough matches by words for the answer asked for: never fewer than `limit` when there are that many.
+			const most = Math.max(limit, 50);
+			const lexical = searchIndex(docs, text, { limit: prefix ? Infinity : most });
+			lexical.hits = lexical.hits.filter(inside).slice(0, most);
 			let semantic = [];
 			if (embeddings) {
 				await loadVectors();
@@ -184,9 +189,14 @@ export function createDocSearch(root, { embeddings = null, fetch: request = fetc
 						// The query as typed, and as its words were read: a word the documents do not
 						// have may be right as typed, so a chunk counts by the nearer of the two.
 						const asked = lexical.corrected ? [text, lexical.corrected] : [text];
+						const askedVectors = await queryVectors(asked);
+						// Nothing is awaited from here to the answer: the chunks' vectors are read after the
+						// query's came back, so the hits and the state returned with them are of one moment.
+						// (Read before it, a first search could miss every vector the model made meanwhile
+						// and still say "ready".)
 						const mine = docKeys.map((key, at) => (inside({ index: at }) ? vectors.get(key) : undefined));
 						const best = new Map();
-						for (const vector of await queryVectors(asked)) {
+						for (const vector of askedVectors) {
 							for (const hit of nearest(vector, mine, Math.max(limit, 12))) {
 								if (!(best.get(hit.index) >= hit.similarity)) best.set(hit.index, hit.similarity);
 							}
@@ -201,7 +211,7 @@ export function createDocSearch(root, { embeddings = null, fetch: request = fetc
 				const chunk = docs.chunks[hit.index];
 				return { path: chunk.path, end: chunk.end, heading: chunk.heading, ...snippetOf(chunk, hit.terms), by: hit.by, score: hit.score };
 			});
-			return { hits, corrected: lexical.corrected, semantic: status() };
+			return { hits, corrected: lexical.corrected, semantic: status(docKeys) };
 		},
 		status,
 		/** Resolves once the background embedding has stopped (done, or failed). */

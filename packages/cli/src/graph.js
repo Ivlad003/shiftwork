@@ -1,5 +1,7 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { loadTickets, READY, RESOLVED } from "./core/index.js";
+import { compareTicketNumbers as byNumber, loadTrackerConfig, openRepoTracker, READY, RESOLVED } from "./core/index.js";
 
 import { blockerCycles, resolveTrackerRoot } from "./tickets-check.js";
 
@@ -24,7 +26,8 @@ const CLASS_DEFS = [
 const escape = (text) =>
 	String(text ?? "").replace(/["[\]<>]/g, (c) => ({ '"': "#quot;", "[": "#91;", "]": "#93;", "<": "#lt;", ">": "#gt;" })[c]);
 
-const byNumber = (a, b) => Number(a) - Number(b);
+/** A ticket's Mermaid node id: `t03`, and `t1_2` for an OpenSpec task `1.2` (an id is one plain word). */
+const nodeId = (number) => `t${String(number).replace(/\W/g, "_")}`;
 
 /**
  * A feature's tickets and `Blocked by` edges as a Mermaid flowchart.
@@ -32,7 +35,8 @@ const byNumber = (a, b) => Number(a) - Number(b);
  * One node per ticket (`t03["03 Title · ready"]`, classed by status), one edge
  * per blocker from blocker to blocked (`t02 --> t03`), a missing blocker as a
  * dashed `t07["07 missing"]` node, and edges on a blocker cycle (or a self-block)
- * as `-.->|cycle|`.
+ * as `-.->|cycle|`. An OpenSpec change's tasks draw the same way: `t1_2["1.2 Title · ready"]`,
+ * each task under the one before it.
  *
  * @param {{ feature?: string, number?: string, title?: string, status?: string, blockedBy: string[] }[]} tickets
  * @param {string} feature
@@ -49,16 +53,16 @@ export function featureGraph(tickets, feature) {
 	const rows = ["flowchart TD"];
 	for (const t of own) {
 		const status = t.status === READY ? "ready" : (t.status ?? "no status");
-		rows.push(`  t${t.number}["${t.number} ${escape(t.title)} · ${escape(status)}"]:::${CLASSES.get(t.status) ?? "other"}`);
+		rows.push(`  ${nodeId(t.number)}["${t.number} ${escape(t.title)} · ${escape(status)}"]:::${CLASSES.get(t.status) ?? "other"}`);
 	}
 	const missing = [...new Set(own.flatMap((t) => t.blockedBy).filter((n) => !numbers.has(n)))].sort(byNumber);
-	for (const n of missing) rows.push(`  t${n}["${n} missing"]:::missing`);
+	for (const n of missing) rows.push(`  ${nodeId(n)}["${n} missing"]:::missing`);
 
 	const edges = own.flatMap((t) => [...new Set(t.blockedBy)].map((blocker) => ({ blocker, blocked: t.number })));
 	edges.sort((a, b) => byNumber(a.blocker, b.blocker) || byNumber(a.blocked, b.blocked));
 	for (const { blocker, blocked } of edges) {
 		const arrow = cycleHops.has(`${blocked}>${blocker}`) ? "-.->|cycle|" : "-->";
-		rows.push(`  t${blocker} ${arrow} t${blocked}`);
+		rows.push(`  ${nodeId(blocker)} ${arrow} ${nodeId(blocked)}`);
 	}
 	for (const line of CLASS_DEFS) rows.push(`  ${line}`);
 	return rows.join("\n");
@@ -66,7 +70,8 @@ export function featureGraph(tickets, feature) {
 
 /**
  * `shiftwork graph <feature> [--dir <path>]`: print the feature's graph to
- * stdout, cycle problems to stderr. Read-only.
+ * stdout, cycle problems to stderr. Read-only. The tickets are those of the tracker the runner
+ * works (`.scratch/`, or OpenSpec: the feature is then a change).
  *
  * @returns {Promise<number>} exit code: 0, or 1 when the feature has no tickets
  */
@@ -78,7 +83,9 @@ export async function graph(argv) {
 	});
 	const feature = positionals[0];
 	if (!feature) throw new Error("usage: shiftwork graph <feature> [--dir <path>]");
-	const tickets = (await loadTickets(await resolveTrackerRoot({ dir: values.dir }))).filter((t) => t.feature === feature);
+	const root = await resolveTrackerRoot({ dir: values.dir });
+	const config = await loadTrackerConfig(root, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+	const tickets = (await (await openRepoTracker(root, config)).list()).filter((t) => t.feature === feature);
 	if (!tickets.length) {
 		console.error(`${feature}: no tickets found`);
 		return 1;
