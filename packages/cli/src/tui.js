@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { loadConfig } from "./core/index.js";
@@ -21,15 +21,17 @@ feature <f> is paused (p resumes it) while its feature is paused) · p pauses
 or resumes the feature under the cursor — its folder row or one of its
 ticket rows (the notice says ⏸ <f> paused / ▶ <f> resumed; the next frame,
 within a second, shows the frontier without the paused feature's tickets)
-· a opens the document under the cursor in the browser to read and annotate it
-(shiftwork annotate): a ticket row's ticket, a feature row's spec; the notice
-shows the page's address, and the page stops with the TUI
+· a opens the document under the cursor in the reader, here in the terminal, to
+read and annotate it: a ticket row's ticket, a feature row's spec (see The
+reader below); o opens the same document in the browser page of shiftwork
+annotate — the notice shows the page's address, and the page stops with the TUI
 · the Files tab (7) lists the repo's markdown files as a tree: ←→ or enter fold a
-directory, enter (or a) opens the file in that page; / there filters the files by
-name as you type, and tab in the prompt turns it into a search of their content,
-run on enter — the places that answer the query, the best first, a mistyped word
-forgiven (and by meaning too when an embedding model is set, see shiftwork
-annotate --help); enter on a place opens its file at that line
+directory, enter (or a) opens the file in the reader, o in the browser page; /
+there filters the files by name as you type, and tab in the prompt turns it into
+a search of their content, run on enter — the places that answer the query, the
+best first, a mistyped word forgiven (and by meaning too when an embedding model
+is set, see shiftwork annotate --help); enter on a place opens its file at that
+line
 · r runs the whole queue (under a feature filter, that feature) in a detached
 runner, and asks first: the first r says what it would start (how many tickets
 are ready, which goes first, how many wait behind), r again starts it, esc or
@@ -54,9 +56,9 @@ matches inside the details ([…] brackets, reverse video in colour) — enter t
 stops typing and keeps the search, and enter again scrolls to the next match —
 a kept details search keeps its keys in the footer
 (enter next match · esc clear) instead of the tab's. While you type, letters — n, r, s, d, f, p, q and digits
-included — go to the query, not their commands (Ctrl-C still quits); the header
-shows the prompt on its own line (/ query · scope) and the footer swaps in the
-search keys while you type · 
+included — go to the query, not their commands, and a pasted text goes in whole
+(Ctrl-C still quits); the header shows the prompt on its own line
+(/ query · scope) and the footer swaps in the search keys while you type · 
 q quits. The mouse works in the interactive view: click a tab label to
 switch tabs, click a row to move the cursor there (click it again to open it,
 like enter), the wheel moves the cursor. The Resolved tab (5) lists the
@@ -86,6 +88,29 @@ for the Resolved tab), or nothing matches the search. The
 details view's first line carries the same label, plus the reason line for a
 needs-you ticket. --once and the plain-text fallback print the same words
 without colour.
+
+The reader (a, or enter on a file) shows a markdown document in place of the
+list, as it is written: its lines numbered and wrapped to the width, the
+annotations it has under the lines they are about (↳ question · L12–14: Why?)
+and a bar in the margin beside those lines. It makes the annotations shiftwork
+annotate makes, without the browser, and writes each to the same block in the
+file at once. ↑↓/j k move the cursor · f and b a page forward and back · g and G
+to the first and last line · n and N to the next and previous annotation · the
+wheel moves it too. A type key marks the cursor's line — c comment, q question,
+d delete, v verify, u unclear, r replace: d, v and u at once; c, q and r after
+their note, typed on the last line of the screen (enter saves it, esc drops it,
+a pasted text goes in whole). To mark several lines press space on the first,
+move to the last, then the type key. w is a comment on the whole document. On an
+annotation's row e (or enter) edits its note and x removes it. o opens the
+document in the browser page at the cursor's line. esc goes back to the list.
+While the reader is open every key is its own: r, d, q and the digits do not
+run, plan, quit or switch tabs (Ctrl-C quits). An annotation made here quotes
+the plain text of its lines, so the page finds it in the same place; a save
+keeps annotations written meanwhile (a browser tab, an agent that deleted the
+items it acted on). When a save fails the annotation stays in the reader, the
+head line says NOT SAVED and the notice says why: esc tries again, and only a
+second esc leaves without it (Ctrl-C asks the same way). A ticket a live runner
+holds opens read-only.
 
 On a narrow terminal the header gives up the date, then the name and version,
 then the seconds, then the tab words (3 Cool, 5 Done, 6 GH), then every word
@@ -121,7 +146,9 @@ export async function tui(argv, options = {}) {
 		console.log(HELP);
 		return 0;
 	}
-	const root = values.dir ?? process.cwd();
+	// Absolute, so a ticket's path (the root joined with its place) is one whatever `--dir` was typed as:
+	// the reader and the annotate page open the file by it.
+	const root = resolve(values.dir ?? process.cwd());
 
 	if (values.once || !(options.tty ?? process.stdout.isTTY)) {
 		const state = await collectDashboardState(root);
@@ -342,7 +369,7 @@ function singleFlight(run) {
 async function fallback(root, error) {
 	const reason = error?.message ? ` (${error.message})` : "";
 	process.stdout.write(
-		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–7 tabs · n run ticket · p pause · a annotate · r run queue (asks first) · s stop · x remove STOP · d dry-run · f filter · g dark-factory · q quit)\n`,
+		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–7 tabs · n run ticket · p pause · a read and annotate · o the same in the browser · r run queue (asks first) · s stop · x remove STOP · d dry-run · f filter · g dark-factory · q quit)\n`,
 	);
 	let last = null;
 	const paint = () => {

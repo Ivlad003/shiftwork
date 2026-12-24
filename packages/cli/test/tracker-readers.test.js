@@ -208,16 +208,19 @@ test("ticket numbers sort part by part: the status table lists an OpenSpec task 
 	assert.deepEqual([...table.matchAll(/^\| (\d[\d.]*) /gm)].map((m) => m[1]), ["1.1", "1.2", "1.10", "1.11", "2.1"]);
 });
 
-test("the TUI's a on an OpenSpec row opens the change's own files, not the runner's state file", async () => {
+test("the TUI's a and o on an OpenSpec row open the change's own files, not the runner's state file", async () => {
 	const made = await repo({ scratch: true, openspec: true, config: { tracker: "openspec" } });
 	const state = await collectDashboardState(made.root, { now, agentDir: made.agentDir });
 	const idle = { run: null, features: [], featureFilter: null, notice: null, dryRun: null };
 
-	const onChange = reduceKey(idle, "a", state);
-	assert.deepEqual(onChange.effects, [{ type: "annotate", path: join("openspec", "changes", "refund", "proposal.md") }]);
-	assert.equal(onChange.state.notice, "opening refund's proposal…");
-	const onTask = reduceKey(reduceKey(idle, "down", state).state, "a", state);
-	assert.deepEqual(onTask.effects, [{ type: "annotate", path: join(made.root, "openspec", "changes", "refund", "tasks.md") }]);
+	// a reads the file here, in the reader; o opens the same file in the browser page.
+	for (const [key, type, where] of [["a", "read", ""], ["o", "annotate", " in the browser"]]) {
+		const onChange = reduceKey(idle, key, state);
+		assert.deepEqual(onChange.effects, [{ type, path: join("openspec", "changes", "refund", "proposal.md") }]);
+		assert.equal(onChange.state.notice, `opening refund's proposal${where}…`);
+		const onTask = reduceKey(reduceKey(idle, "down", state).state, key, state);
+		assert.deepEqual(onTask.effects, [{ type, path: join(made.root, "openspec", "changes", "refund", "tasks.md") }]);
+	}
 });
 
 test("dashboard: an OpenSpec task's details read its own section of .shiftwork.md, never another task's", async () => {

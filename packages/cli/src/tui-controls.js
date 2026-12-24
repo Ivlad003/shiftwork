@@ -8,17 +8,23 @@ import { collectDryRunLines } from "./dry-run.js";
 import { featurePauseCommand } from "./feature-pause.js";
 import { needsManualCheck, queueSummary, ticketStatusColumn } from "./queue-summary.js";
 import { termMatch, tokenize } from "./search-index.js";
+import { openReader, PASTE, reduceReader, reduceReaderMouse, reloadReader, storedMarks } from "./tui-reader.js";
 
 // The status column's words are queue-summary.js's; they are exported here too, where they began.
 export { ticketStatusColumn };
 
-/** The keys the TUI handles: r run (asked twice) · s stop (with handoff) · x remove a STOP file · d dry-run · f feature filter · g dark-factory · p pause · a annotate · / search · q quit. */
-export const TUI_KEYS = ["r", "s", "x", "d", "f", "g", "p", "a", "/", "q", "\x03"];
+/** The keys the TUI handles: r run (asked twice) · s stop (with handoff) · x remove a STOP file · d dry-run · f feature filter · g dark-factory · p pause · a read and annotate · o the same document in the browser · / search · q quit. */
+export const TUI_KEYS = ["r", "s", "x", "d", "f", "g", "p", "a", "o", "/", "q", "\x03"];
 
-/** The seven tabs, switched with `1`–`7` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2), GitHub (github-watch) and Files (the repo's markdown files, opened in `shiftwork annotate`). */
+/** The seven tabs, switched with `1`–`7` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2), GitHub (github-watch) and Files (the repo's markdown files, read and annotated in the TUI's reader). */
 export const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github", "files"];
 
 const ARROWS = { A: "up", B: "down", C: "right", D: "left" };
+/** Home and End as `ESC[H` / `ESC[F` (or `ESC O H` / `ESC O F`), and the keys that end in `~`. */
+const EDGES = { H: "home", F: "end" };
+const TILDE_KEYS = { 1: "home", 4: "end", 5: "pageup", 6: "pagedown", 7: "home", 8: "end" };
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
 
 /**
  * The rows the Queue tab shows and its cursor moves over (spec stories 1, 2, 4, 7):
@@ -269,6 +275,7 @@ function normalize(state, dashboard) {
 		details: state.details ?? null,
 		selectedWorker: state.selectedWorker ?? null,
 		confirm: state.confirm ?? null,
+		reader: state.reader ?? null,
 	};
 }
 
@@ -305,8 +312,12 @@ export function runQueuePreview(dashboard, filter = null) {
  * query: printable keys — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits included — are text, not commands.
  * Effects are data for the executor: { type: "start-runner" | "stop-runner" | "dry-run", feature,
  * ticket, darkFactory } or { type: "toggle-pause", feature } (feature-pause, ticket 02) or
- * { type: "annotate", path, line } or { type: "search-docs", query } (the Files tab) or
- * { type: "clear-stop" } or { type: "quit" }. `r` works the whole queue (or the filtered feature),
+ * { type: "read", path, line } (open a document in the reader) or { type: "save-annotations", close }
+ * (write the reader's annotations to its file) or { type: "annotate", path, line } (the browser
+ * page) or { type: "search-docs", query } (the Files tab) or { type: "clear-stop" } or { type: "quit" }.
+ * While a document is open in the reader (`reader`, tui-reader.js) every key is the reader's:
+ * `reduceReader` says what each does, and `esc` there comes back to the list.
+ * `r` works the whole queue (or the filtered feature),
  * so it asks first: the first `r` says what it would run (`runQueuePreview`) and sets `confirm`,
  * `r` again starts the runner, and any other key drops the question (`esc` only cancels it).
  * A second `r` while a runner is live is refused with a notice
@@ -325,6 +336,11 @@ export function runQueuePreview(dashboard, filter = null) {
  * leaves the state untouched.
  */
 export function reduceKey(state, key, dashboard = {}) {
+	if (state.reader) {
+		const norm = normalize(state, dashboard);
+		const next = reduceReader(norm.reader, key);
+		return { state: { ...norm, reader: next.reader, notice: next.notice ?? null }, effects: next.effects };
+	}
 	const editing = editSearchKey(state, key, dashboard);
 	if (editing) return editing;
 	// The question `r` asked is answered by the next key: `r` again starts, anything else drops it.
@@ -437,7 +453,9 @@ export function reduceKey(state, key, dashboard = {}) {
 		case "p":
 			return pauseKey(state, dashboard);
 		case "a":
-			return annotateKey(state, dashboard);
+			return annotateKey(state, dashboard, "read");
+		case "o":
+			return annotateKey(state, dashboard, "annotate");
 		case "n":
 			return startSelected(state, dashboard);
 		default:
@@ -452,9 +470,16 @@ export function reduceKey(state, key, dashboard = {}) {
  * the current tab's cursor to that row of its rows, and a click on the row already under the
  * cursor acts as `enter`; `{ type: "wheel", delta }` moves the cursor by `delta` rows (negative
  * scrolls up), clamped. An action the view can't take — a row off the list, an unknown tab —
- * leaves the state untouched. Pure: no I/O, testable without a terminal.
+ * leaves the state untouched. While the reader is open a click on one of its rows and the wheel
+ * move its cursor (`reduceReaderMouse`). Pure: no I/O, testable without a terminal.
  */
 export function reduceMouse(state, action, dashboard = {}) {
+	if (state.reader) {
+		// The reader covers the tab: the wheel and a click move its cursor, the tab labels wait for esc.
+		const norm = normalize(state, dashboard);
+		if (action?.type === "click" && TABS.includes(action.tab)) return { state: { ...norm, notice: `esc closes ${norm.reader.path} first` }, effects: [] };
+		return { state: { ...norm, reader: reduceReaderMouse(norm.reader, action) }, effects: [] };
+	}
 	switch (action?.type) {
 		case "click": {
 			if (TABS.includes(action.tab) && (action.tab !== state.tab || planOpen(state))) {
@@ -531,7 +556,7 @@ function actedRow(norm, dashboard) {
 }
 
 /** The keys that act on a row of the tab's list, which an open plan covers. */
-const PLAN_BLOCKED_KEYS = new Set(["n", "p", "a", "enter", "left", "right", "/"]);
+const PLAN_BLOCKED_KEYS = new Set(["n", "p", "a", "o", "enter", "left", "right", "/"]);
 
 /** The open plan scrolled by `step` of its lines, kept inside them. */
 function scrollPlan(view, step) {
@@ -594,18 +619,22 @@ function foldDir(norm, dashboard, fold) {
 }
 
 /**
- * Enter on the Files tab (and `a`): a directory opens or closes; a file opens in the annotate
- * page; a place a search found opens its file at that line. Emits { type: "annotate", path, line }.
+ * Enter on the Files tab (and `a`, and `o` for the browser): a directory opens or closes; a file
+ * opens in the reader (`effect` "read") or in the annotate page ("annotate"); a place a search
+ * found opens its file at that line. Emits { type: effect, path, line }.
  */
-function openFileRow(norm, dashboard) {
+function openFileRow(norm, dashboard, effect = "read") {
 	const row = fileRows(dashboard, norm)[norm.cursor.files];
 	if (!row) return { state: { ...norm, notice: "annotate: no file under the cursor" }, effects: [] };
 	if (row.kind === "dir") return foldDir(norm, dashboard, null);
 	const line = row.kind === "hit" ? row.line : undefined;
-	return { state: { ...norm, notice: `opening ${row.path}${line ? `:${line}` : ""}…` }, effects: [{ type: "annotate", path: row.path, line }] };
+	return { state: { ...norm, notice: `opening ${row.path}${line ? `:${line}` : ""}${inBrowser(effect)}…` }, effects: [{ type: effect, path: row.path, line }] };
 }
 
-/** Enter: open the selected ticket's details (Queue, Resolved), select a worker's log (Agents), jump to the issue's feature (GitHub), or open the file (Files). */
+/** What an opening notice adds when the document goes to the browser page, not to the reader. */
+const inBrowser = (effect) => (effect === "annotate" ? " in the browser" : "");
+
+/** Enter: open the selected ticket's details (Queue, Resolved), select a worker's log (Agents), jump to the issue's feature (GitHub), or open the file in the reader (Files). */
 function enterKey(state, dashboard) {
 	const norm = normalize(state, dashboard);
 	if (norm.tab === "files") return openFileRow(norm, dashboard);
@@ -715,7 +744,7 @@ export function keptTicketSearch(state) {
 /**
  * The search prompt's keys while it is open for typing (`search.editing`, GitHub #3):
  * printable keys append to the query — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits are text,
- * not commands — `backspace` deletes the last character, `tab` toggles the scope between
+ * not commands — and so does a pasted text; `backspace` deletes the last character, `tab` toggles the scope between
  * `global` and `feature` (the feature captured when the prompt opened; on the Files tab between
  * `files` and `content`), `enter` stops editing and keeps the filter — in the `content` scope it
  * runs the search: { type: "search-docs", query } — `esc` clears the query and closes the prompt. Anything
@@ -731,6 +760,8 @@ function editSearchKey(state, key, dashboard) {
 		search: { ...search, query },
 		cursor: search.scope === "files" ? { ...state.cursor, files: 0 } : state.cursor,
 	});
+	// A pasted text is the query's, on one line.
+	if (key.startsWith(PASTE)) return { state: normalize(retyped((search.query ?? "") + key.slice(PASTE.length).replace(/\s+/g, " ")), dashboard), effects: [] };
 	if ([...key].length === 1) {
 		const code = key.codePointAt(0);
 		if (code >= 0x20 && code !== 0x7f) {
@@ -779,20 +810,21 @@ function pauseKey(state, dashboard) {
 }
 
 /**
- * `a`: open the document under the Queue or Resolved cursor in the annotate page (`shiftwork
- * annotate`): a ticket row's ticket file, a feature row's `spec.md` (with the OpenSpec tracker,
- * `dashboard.tracker`: the change's `tasks.md` and `proposal.md`, the files a person writes,
- * not the runner's own `.shiftwork.md`); on the Files tab, the file
- * under the cursor (a search's place: at its line). Emits { type: "annotate", path, line }; the
- * executor starts the page's server once per TUI and opens the browser on the file. The other
- * tabs have no document under the cursor.
+ * `a` and `o`: open the document under the Queue or Resolved cursor — a ticket row's ticket
+ * file, a feature row's `spec.md` (with the OpenSpec tracker, `dashboard.tracker`: the change's
+ * `tasks.md` and `proposal.md`, the files a person writes, not the runner's own `.shiftwork.md`);
+ * on the Files tab, the file under the cursor (a search's place: at its line). `a` opens it in
+ * the reader, here in the terminal (`effect` "read": the executor reads the file and the reader
+ * takes the tab's place); `o` in the annotate page ("annotate": the executor starts the page's
+ * server once per TUI and opens the browser on the file). Emits { type: effect, path, line }.
+ * The other tabs have no document under the cursor.
  */
-function annotateKey(state, dashboard) {
+function annotateKey(state, dashboard, effect) {
 	const norm = normalize(state, dashboard);
 	if (norm.tab === "files") {
 		const row = fileRows(dashboard, norm)[norm.cursor.files];
 		if (row?.kind === "dir") return { state: { ...norm, notice: `annotate: ${row.path}/ is a directory (enter opens it)` }, effects: [] };
-		return openFileRow(norm, dashboard);
+		return openFileRow(norm, dashboard, effect);
 	}
 	if (norm.tab !== "queue" && norm.tab !== "resolved") {
 		return { state: { ...norm, notice: "annotate: pick a ticket or a feature on the Queue or Resolved tab, or a file on the Files tab" }, effects: [] };
@@ -802,13 +834,13 @@ function annotateKey(state, dashboard) {
 	const openspec = dashboard?.tracker === "openspec";
 	if (row.kind !== "ticket") {
 		const path = openspec ? join("openspec", "changes", row.feature, "proposal.md") : join(".scratch", row.feature, "spec.md");
-		return { state: { ...norm, notice: `opening ${row.feature}'s ${openspec ? "proposal" : "spec"}…` }, effects: [{ type: "annotate", path }] };
+		return { state: { ...norm, notice: `opening ${row.feature}'s ${openspec ? "proposal" : "spec"}${inBrowser(effect)}…` }, effects: [{ type: effect, path }] };
 	}
 	const ticket = (dashboard?.tickets ?? []).find((t) => t.feature === row.feature && t.number === row.number);
 	if (!ticket?.path) return { state: { ...norm, notice: `annotate: ${row.feature}/${row.number} has no file` }, effects: [] };
 	// An OpenSpec task's `path` is the runner's state file; the task itself is a line of the change's tasks.md.
 	const path = openspec ? join(dirname(ticket.path), "tasks.md") : ticket.path;
-	return { state: { ...norm, notice: `opening ${row.feature}/${row.number}…` }, effects: [{ type: "annotate", path }] };
+	return { state: { ...norm, notice: `opening ${row.feature}/${row.number}${inBrowser(effect)}…` }, effects: [{ type: effect, path }] };
 }
 
 /**
@@ -876,12 +908,15 @@ function refusalReason(dashboard, row) {
 }
 
 /**
- * Decode raw terminal input into key names: the arrow escape sequences, `enter`, `esc`, `tab`,
- * `backspace`, Ctrl-C (as `"\x03"`, like today) and printable characters — several keys may
- * arrive in one chunk. Kitty keyboard-protocol CSI-u sequences (`ESC[<code>[;<mods>[:<event>]]u`,
+ * Decode raw terminal input into key names: the arrow escape sequences, `pageup`, `pagedown`,
+ * `home` and `end`, `enter`, `esc`, `tab`, `backspace`, Ctrl-C (as `"\x03"`, like today) and
+ * printable characters — several keys may arrive in one chunk. A bracketed paste (pi-tui turns
+ * the mode on and hands a paste over whole) is one key, `paste:<its text>`: a prompt that takes
+ * text adds it, and nowhere do its letters and line breaks run as commands. Kitty keyboard-protocol CSI-u sequences (`ESC[<code>[;<mods>[:<event>]]u`,
  * which the terminal sends because pi-tui enables the protocol) decode to the same names:
  * `ESC[27u` is `esc`, `ESC[99;5u` is Ctrl-C; release events (`:3`) are dropped, repeats keep
- * the key. Unknown escape sequences are consumed, not decoded into garbage.
+ * the key — an arrow's too (`ESC[1;1:2B`), so a held arrow keeps moving. Unknown escape
+ * sequences are consumed, not decoded into garbage.
  */
 export function decodeKeys(data) {
 	const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data ?? "");
@@ -895,19 +930,31 @@ export function decodeKeys(data) {
 				i += 3;
 				continue;
 			}
+			if (text.startsWith(PASTE_START, i)) {
+				// A paste is one key, its text whole: its line breaks and letters are never keys.
+				const from = i + PASTE_START.length;
+				const end = text.indexOf(PASTE_END, from);
+				const pasted = text.slice(from, end < 0 ? text.length : end);
+				if (pasted) keys.push(`${PASTE}${pasted}`);
+				i = end < 0 ? text.length : end + PASTE_END.length;
+				continue;
+			}
+			if ((seq === "[" || seq === "O") && EDGES[text[i + 2]]) {
+				keys.push(EDGES[text[i + 2]]);
+				i += 3;
+				continue;
+			}
 			if (seq === "[") {
 				// Another CSI sequence (page keys, F keys, kitty CSI-u…): consume it through
-				// its final byte; a CSI-u one decodes to its key.
+				// its final byte; a CSI-u one and a key that moves the cursor decode to their keys.
 				const rest = text.slice(i + 2);
 				const end = rest.search(/[A-Za-z~]/);
 				if (end < 0) {
 					i = text.length;
 					continue;
 				}
-				if (rest[end] === "u") {
-					const key = decodeCsiU(rest.slice(0, end));
-					if (key !== null) keys.push(key);
-				}
+				const key = rest[end] === "u" ? decodeCsiU(rest.slice(0, end)) : decodeFunctional(rest.slice(0, end), rest[end]);
+				if (key !== null) keys.push(key);
 				i += end + 3;
 				continue;
 			}
@@ -946,6 +993,22 @@ export function decodeKeys(data) {
 	return keys;
 }
 
+/**
+ * A key that moves the cursor, spelled with parameters: a page key or an end (`<n>~`), or — as a
+ * terminal on the kitty protocol sends an arrow held down — `1;<mods>:<event>` before the arrow's
+ * letter. A repeat is the key again, so a held arrow keeps scrolling; a release is no key; with
+ * Ctrl, Alt or Cmd it is another key, and no key here.
+ */
+function decodeFunctional(params, final) {
+	const [keyPart = "", modPart = ""] = params.split(";");
+	const [mods = "", event = "1"] = modPart.split(":");
+	if (event === "3") return null;
+	if (((Number(mods) || 1) - 1) & (2 | 4 | 8 | 16 | 32)) return null;
+	if (final === "~") return TILDE_KEYS[keyPart] ?? null;
+	if (keyPart !== "" && keyPart !== "1") return null;
+	return ARROWS[final] ?? EDGES[final] ?? null;
+}
+
 /** The kitty CSI-u codes with a key name the reducer understands: Esc, enter, tab, backspace. */
 const CSI_U_KEYS = { 27: "esc", 13: "enter", 9: "tab", 127: "backspace" };
 
@@ -974,15 +1037,17 @@ function decodeCsiU(params) {
  * `setDashboard`, keys through `handleKey` (decoded names go straight through), and `view`
  * (the tabbed view state: tab, cursors, collapsed features, the Files tab's open directories
  * and its content search's answer, details, selectedWorker, featureFilter, notice, dryRun,
- * search) is merged over the dashboard state for rendering.
+ * search, and `reader`, the document open in the reader) is merged over the dashboard state
+ * for rendering.
  * `onChange` fires after every change.
- * Effects are injectable so tests can drive them with a stub runner.
+ * Effects are injectable so tests can drive them with a stub runner: `read` gives the reader
+ * its document (`readDocument`), `saveMarks` writes its annotations (`saveReaderMarks`).
  */
-export function createTuiControls({ root, start, stop, clearStop, plan, togglePause, annotate, searchDocs, onChange, onQuit } = {}) {
-	// The annotate page's server, started by the first `a` and closed on quit.
+export function createTuiControls({ root, start, stop, clearStop, plan, togglePause, annotate, read, saveMarks, searchDocs, onChange, onQuit } = {}) {
+	// The annotate page's server, started by the first `o` and closed on quit.
 	let annotateServer = null;
 	// The ranked search of the markdown files, made by the first content search or the first
-	// `a`: the Files tab and the page ask the same one.
+	// `o`: the Files tab and the page ask the same one.
 	let docSearch = null;
 	const openDocSearch = async () => {
 		if (!docSearch) {
@@ -999,6 +1064,8 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 				annotateServer = opened.server;
 				return opened;
 			}),
+		read: read ?? readDocument,
+		"save-annotations": saveMarks ?? saveReaderMarks,
 		"search-docs": searchDocs ?? (async (_root, effect) => (await openDocSearch()).search(effect.query, { limit: 30 })),
 		"start-runner": start ??
 			((root_, effect) => startDetachedRunner(root_, { feature: effect.feature, ticket: effect.ticket, darkFactory: effect.darkFactory })),
@@ -1021,6 +1088,7 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 		dryRun: null,
 		search: null,
 		confirm: null,
+		reader: null,
 	};
 	let quit = onQuit ?? (() => {});
 
@@ -1079,6 +1147,30 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 					setView({ ...view, notice: `annotate: ${res.path} · ${res.url}` });
 					break;
 				}
+				case "read": {
+					// The document takes the tab's place once it is read: a file that is gone leaves the list there.
+					const doc = await effects.read(root, effect);
+					const reader = openReader(doc, { line: effect.line });
+					setView({ ...view, reader, notice: reader.claimedBy ? `runner pid ${reader.claimedBy} is working this ticket: read-only until the shift ends` : null });
+					break;
+				}
+				case "save-annotations": {
+					const reader = view.reader;
+					if (!reader) break;
+					let doc;
+					try {
+						doc = await effects["save-annotations"](root, { path: reader.path, marks: storedMarks(reader), base: reader.base, version: reader.version });
+					} catch (error) {
+						// Nothing a reader made is dropped: the marks stay here, said to be out of the file.
+						const again = effect.close ? "esc again closes without them" : "esc tries again";
+						setView({ ...view, reader: { ...view.reader, unsaved: true }, notice: `not saved: ${String(error.message).replace(/\.$/, "")} · ${again}` });
+						break;
+					}
+					const count = doc.annotations.length;
+					const saved = count ? `saved: ${count} ${count === 1 ? "annotation" : "annotations"} in ${reader.path}` : `saved: no annotations left in ${reader.path}`;
+					setView({ ...view, reader: effect.close ? null : reloadReader(view.reader, doc), notice: saved });
+					break;
+				}
 				case "search-docs": {
 					const found = await effects["search-docs"](root, effect);
 					// A newer search, or esc, has replaced this one meanwhile: its answer is dropped.
@@ -1101,7 +1193,8 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 				...view,
 				dryRun: effect.type === "dry-run" ? null : view.dryRun,
 				docSearch: effect.type === "search-docs" ? null : view.docSearch,
-				notice: `${effect.type} failed: ${error.message}`,
+				// A document that is not there (a feature with no spec.md) is said in the file's own words.
+				notice: effect.type === "read" ? `cannot open ${error.message}` : `${effect.type} failed: ${error.message}`,
 			});
 		}
 	}
@@ -1121,6 +1214,7 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 			dryRun: state.dryRun ?? null,
 			search: state.search ?? null,
 			confirm: state.confirm ?? null,
+			reader: state.reader ?? null,
 		});
 	};
 
@@ -1151,6 +1245,45 @@ export function createTuiControls({ root, start, stop, clearStop, plan, togglePa
 			return list;
 		},
 	};
+}
+
+/**
+ * A document for the reader: `effect.path` (absolute, or from the root) read as its source
+ * lines and annotations (`readSource`). Throws when the file is missing or is not markdown.
+ */
+export async function readDocument(root, effect) {
+	const { readSource } = await import("./annotate-docs.js");
+	return readSource(root, relative(root, resolve(root, effect.path)).split(sep).join("/"));
+}
+
+/** How often a save merges with a list saved meanwhile and tries again, before it gives up. */
+const MERGE_TRIES = 3;
+
+/**
+ * Write the reader's annotations (`marks`) to the document's block, as the annotate page's save
+ * does: the file is read afresh and only the block changes. `version` names the list the marks
+ * were made from (`base`); when the file holds another by now — a browser tab saved, an agent
+ * deleted the items it acted on — the two are merged (`mergeAnnotations`: theirs stay, mine are
+ * added, what I removed goes) and saved again. Throws with the reason when nothing was written:
+ * a live runner holds the ticket, the file is gone, a note is missing.
+ *
+ * @returns the document as `readSource` gives it, after the write
+ */
+export async function saveReaderMarks(root, { path, marks, base, version }) {
+	const { readSource, saveAnnotations } = await import("./annotate-docs.js");
+	const { mergeAnnotations } = await import("./annotate-page/anchor.js");
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await saveAnnotations(root, path, marks, { base: version });
+			return readSource(root, path);
+		} catch (error) {
+			if (!error?.data?.conflict || attempt >= MERGE_TRIES) throw error;
+			const theirs = await readSource(root, path);
+			marks = mergeAnnotations(base, marks, theirs.annotations);
+			base = theirs.annotations;
+			version = theirs.version;
+		}
+	}
 }
 
 /**

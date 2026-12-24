@@ -1731,6 +1731,14 @@ test("interactive: a kit with TUI and no TuiAltScreen (pi-tui 0.80, github#16) o
 	}
 });
 
+test("tui: --dir typed as a relative path is the absolute root the views get, so a ticket's path opens whatever it was typed as", async () => {
+	const roots = [];
+	const kit = { ProcessTerminal: class {}, Text: class {}, TuiAltScreen: class {} };
+	const code = await tui(["--dir", join("some", "repo")], { tty: true, loaded: { kit }, interactive: async (root) => (roots.push(root), 0) });
+	assert.equal(code, 0);
+	assert.deepEqual(roots, [join(process.cwd(), "some", "repo")]);
+});
+
 test("tui: a loaded kit with no function screen class uses the plain-text fallback", async () => {
 	const calls = [];
 	const code = await tui([], {

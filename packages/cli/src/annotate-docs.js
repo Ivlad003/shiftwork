@@ -119,6 +119,19 @@ export async function readDoc(root, path) {
 	return { path, html, headings, lines, annotations, hash: hashOf(text), version: versionOf(annotations), ticket: isTicket(path), claimedBy: await claimedBy(root, file, path) };
 }
 
+/**
+ * A document for the terminal's reader (`shiftwork tui`): its body as the lines it is written in,
+ * its annotations, their `version` and the runner's claim, as {@link readDoc} gives them. Nothing
+ * is rendered: the reader shows the source.
+ *
+ * @returns {Promise<{ path: string, lines: string[], annotations: import("./annotations.js").Annotation[], version: string, ticket: boolean, claimedBy: number | null }>}
+ */
+export async function readSource(root, path) {
+	const file = await resolveDoc(root, path);
+	const { body, annotations } = splitAnnotations(await readFile(file, "utf8"));
+	return { path, lines: body.split("\n"), annotations, version: versionOf(annotations), ticket: isTicket(path), claimedBy: await claimedBy(root, file, path) };
+}
+
 /** Only the annotations of a document (no rendering). */
 export async function readAnnotations(root, path) {
 	const file = await resolveDoc(root, path);

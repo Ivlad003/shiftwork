@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { collectDashboardState, renderDashboard } from "../src/dashboard.js";
 import { createTuiControls, fileRows, matchFiles, openAnnotatePage, reduceKey, reduceMouse } from "../src/tui-controls.js";
+import { readerItems } from "../src/tui-reader.js";
 
 // The repo's markdown files as `listMarkdown` orders them: a directory's files, then its directories.
 const FILES = ["AGENTS.md", "README.md", ".scratch/demo/spec.md", ".scratch/demo/issues/01-build.md", ".scratch/demo/issues/02-ship.md", "docs/guide.md", "docs/guide.uk.md", "docs/adr/0001-tickets.md"];
@@ -82,12 +83,16 @@ test("reducer: 7 opens Files; ←→ and enter fold a directory, ← on a file c
 	assert.deepEqual(press(idle, "right").openDirs, []);
 });
 
-test("reducer: enter and a open the file under the cursor in the annotate page; a directory is not a document", () => {
+test("reducer: enter and a open the file under the cursor in the reader, o in the annotate page; a directory is not a document", () => {
 	for (const key of ["enter", "a"]) {
 		const { state, effects } = reduceKey({ ...idle, cursor: { files: 1 } }, key, dashboard);
-		assert.deepEqual(effects, [{ type: "annotate", path: "README.md", line: undefined }]);
+		assert.deepEqual(effects, [{ type: "read", path: "README.md", line: undefined }]);
 		assert.equal(state.notice, "opening README.md…");
 	}
+	const browser = reduceKey({ ...idle, cursor: { files: 1 } }, "o", dashboard);
+	assert.deepEqual(browser.effects, [{ type: "annotate", path: "README.md", line: undefined }]);
+	assert.equal(browser.state.notice, "opening README.md in the browser…");
+	assert.match(reduceKey({ ...idle, cursor: { files: 2 } }, "o", dashboard).state.notice, /\.scratch\/ is a directory/);
 	const onDir = reduceKey({ ...idle, cursor: { files: 2 } }, "a", dashboard);
 	assert.deepEqual(onDir.effects, []);
 	assert.match(onDir.state.notice, /\.scratch\/ is a directory/);
@@ -97,8 +102,9 @@ test("reducer: enter and a open the file under the cursor in the annotate page; 
 	// A place a search found opens at its line.
 	const hit = { path: "docs/guide.md", line: 12, end: 14, heading: "Guide", before: "", match: "budget", after: "", by: "text" };
 	const found = reduceKey({ ...idle, docSearch: { query: "budget", hits: [hit] } }, "enter", dashboard);
-	assert.deepEqual(found.effects, [{ type: "annotate", path: "docs/guide.md", line: 12 }]);
+	assert.deepEqual(found.effects, [{ type: "read", path: "docs/guide.md", line: 12 }]);
 	assert.equal(found.state.notice, "opening docs/guide.md:12…");
+	assert.deepEqual(reduceKey({ ...idle, docSearch: { query: "budget", hits: [hit] } }, "o", dashboard).effects, [{ type: "annotate", path: "docs/guide.md", line: 12 }]);
 	// The other tabs say where a document can be picked.
 	assert.match(reduceKey({ ...idle, tab: "log" }, "a", dashboard).state.notice, /or a file on the Files tab/);
 });
@@ -117,7 +123,7 @@ test("reducer: / filters the files by name as it is typed, the cursor back on th
 	const kept = reduceKey(press(state, "down"), "enter", dashboard); // keeps the filter, opens nothing
 	assert.deepEqual(kept.effects, []);
 	assert.equal(kept.state.search.editing, false);
-	assert.deepEqual(reduceKey(kept.state, "enter", dashboard).effects, [{ type: "annotate", path: "docs/guide.uk.md", line: undefined }]);
+	assert.deepEqual(reduceKey(kept.state, "enter", dashboard).effects, [{ type: "read", path: "docs/guide.uk.md", line: undefined }]);
 	// ← → have no directories to fold in a filtered list.
 	assert.deepEqual(press(kept.state, "right").openDirs, []);
 	const cleared = press(kept.state, "esc");
@@ -162,7 +168,7 @@ test("mouse: a click moves the Files cursor, a second click on the row opens it"
 	const moved = reduceMouse(idle, { type: "click", row: 1 }, dashboard);
 	assert.equal(moved.state.cursor.files, 1);
 	assert.deepEqual(moved.effects, []);
-	assert.deepEqual(reduceMouse(moved.state, { type: "click", row: 1 }, dashboard).effects, [{ type: "annotate", path: "README.md", line: undefined }]);
+	assert.deepEqual(reduceMouse(moved.state, { type: "click", row: 1 }, dashboard).effects, [{ type: "read", path: "README.md", line: undefined }]);
 	assert.equal(reduceMouse(idle, { type: "wheel", delta: 2 }, dashboard).state.cursor.files, 2);
 });
 
@@ -179,9 +185,9 @@ test("controls: a content search fills the tab with its places, and enter opens 
 			asked.push([root, effect.query]);
 			return { hits, corrected: "budget", semantic: { state: "ready", model: "bge-m3", done: 9, total: 9 } };
 		},
-		annotate: async (_root, effect) => {
+		read: async (_root, effect) => {
 			opened.push(effect);
-			return { path: effect.path, url: `http://127.0.0.1:1/#/${effect.path}?L=${effect.line}` };
+			return { path: effect.path, lines: ["# Readme", "", "What it costs", ""], annotations: [], version: "v0", claimedBy: null };
 		},
 	});
 	controls.setDashboard(dashboard);
@@ -191,9 +197,14 @@ test("controls: a content search fills the tab with its places, and enter opens 
 	assert.equal(controls.view.cursor.files, 0); // on the best place
 	await controls.handleKey("down");
 	await controls.handleKey("enter");
-	assert.deepEqual(opened, [{ type: "annotate", path: "README.md", line: 3 }]);
-	assert.match(controls.view.notice, /^annotate: README\.md · http/);
-	assert.equal(controls.view.docSearch.hits.length, 2); // the places stay for the next one
+	assert.deepEqual(opened, [{ type: "read", path: "README.md", line: 3 }]);
+	// The reader takes the tab's place, its cursor on the place's line.
+	assert.equal(controls.view.reader.path, "README.md");
+	assert.deepEqual(readerItems(controls.view.reader)[controls.view.reader.at], { kind: "line", line: 3 });
+	assert.equal(controls.view.notice, null);
+	await controls.handleKey("esc"); // back to the places, which stay for the next one
+	assert.equal(controls.view.reader, null);
+	assert.equal(controls.view.docSearch.hits.length, 2);
 	await controls.handleKey("esc");
 	assert.equal(controls.view.docSearch, null);
 	assert.deepEqual(controls.view.openDirs, []);
@@ -243,7 +254,7 @@ test("dashboard: the Files tab shows the tree, the filter and a search's places"
 		"      guide.uk.md",
 		"    ▸ adr/ 1",
 	]);
-	assert.equal(lines.at(-2), "↑↓ move · ←→ fold · enter open in the browser · / filter names, tab: search content · esc back");
+	assert.equal(lines.at(-2), "↑↓ move · ←→ fold · enter read, annotate · o browser · / filter, tab: content");
 
 	lines = frame({ search: { scope: "files", query: "guide", editing: true } });
 	assert.equal(lines[1], "/ guide · file names");

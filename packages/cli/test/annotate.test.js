@@ -476,14 +476,18 @@ const frame = (root) => ({
 });
 const idle = { run: null, features: [], featureFilter: null, notice: null, dryRun: null };
 
-test("reducer: a opens the ticket under the cursor, or the feature's spec on its folder row", () => {
+test("reducer: a opens the ticket under the cursor, or the feature's spec on its folder row, in the reader; o in the browser page", () => {
 	const d = frame("/repo");
 	const folder = reduceKey(idle, "a", d);
-	assert.deepEqual(folder.effects, [{ type: "annotate", path: join(".scratch", "demo", "spec.md") }]);
+	assert.deepEqual(folder.effects, [{ type: "read", path: join(".scratch", "demo", "spec.md") }]);
 	assert.equal(folder.state.notice, "opening demo's spec…");
+	const inBrowser = reduceKey(idle, "o", d);
+	assert.deepEqual(inBrowser.effects, [{ type: "annotate", path: join(".scratch", "demo", "spec.md") }]);
+	assert.equal(inBrowser.state.notice, "opening demo's spec in the browser…");
 
 	const onTicket = reduceKey(reduceKey(idle, "down", d).state, "a", d);
-	assert.deepEqual(onTicket.effects, [{ type: "annotate", path: join("/repo", ".scratch", "demo", "issues", "01-build.md") }]);
+	assert.deepEqual(onTicket.effects, [{ type: "read", path: join("/repo", ".scratch", "demo", "issues", "01-build.md") }]);
+	assert.deepEqual(reduceKey(reduceKey(idle, "down", d).state, "o", d).effects, [{ type: "annotate", path: join("/repo", ".scratch", "demo", "issues", "01-build.md") }]);
 
 	const elsewhere = reduceKey({ ...idle, tab: "agents" }, "a", d);
 	assert.deepEqual(elsewhere.effects, []);
@@ -495,7 +499,7 @@ test("reducer: a opens the ticket under the cursor, or the feature's spec on its
 	assert.equal(typing.state.search.query, "a");
 });
 
-test("a runs the annotate effect and shows the page's address", async () => {
+test("o runs the annotate effect and shows the page's address", async () => {
 	const root = await repo();
 	const seen = [];
 	const controls = createTuiControls({
@@ -507,13 +511,13 @@ test("a runs the annotate effect and shows the page's address", async () => {
 	});
 	controls.setDashboard(frame(root));
 	await controls.handleKey("down");
-	await controls.handleKey("a");
+	await controls.handleKey("o");
 	assert.deepEqual(seen, [join(root, ".scratch", "demo", "issues", "01-build.md")]);
 	assert.equal(controls.view.notice, "annotate: x.md · http://127.0.0.1:1/#/x.md");
 
 	const failing = createTuiControls({ root, annotate: async () => Promise.reject(new Error("no such file")) });
 	failing.setDashboard(frame(root));
-	await failing.handleKey("a");
+	await failing.handleKey("o");
 	assert.equal(failing.view.notice, "annotate failed: no such file");
 });
 
@@ -554,7 +558,7 @@ test("the TUI's own annotate effect starts the page's server and closes it on qu
 	});
 	controls.setDashboard(frame(root));
 	try {
-		await controls.handleKey("a");
+		await controls.handleKey("o");
 		assert.match(controls.view.notice, /^annotate: \.scratch\/demo\/spec\.md · http:\/\/127\.0\.0\.1:\d+\/#\/\.scratch\/demo\/spec\.md$/);
 		const doc = await (await fetch(`${server.url}/api/doc?path=${encodeURIComponent(".scratch/demo/spec.md")}`)).json();
 		assert.equal(doc.headings[0].text, "Spec: Demo");

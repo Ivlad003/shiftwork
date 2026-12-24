@@ -9,6 +9,7 @@ import { parsePostKey } from "./github-post.js";
 import { listMarkdown } from "./annotate-docs.js";
 import { firstTicketLines, formatQueueSummary, NO_VERIFY_MARK, queueSummary } from "./queue-summary.js";
 import { fileRows, githubRows, keptTicketSearch, planOpen, queueRows, runTarget, TABS, ticketStatusColumn } from "./tui-controls.js";
+import { columns, readerBody, readerKeys } from "./tui-reader.js";
 
 // queueRows' `resolved` option: "skip" is the Queue tab's view, "only" the Resolved tab's, null the plain frame's.
 
@@ -77,8 +78,14 @@ const TAB_KEYS = {
 	log: "↑↓ move",
 	resolved: "↑↓ move · ←→ fold · enter open · a annotate · esc back",
 	github: "↑↓ move · enter open in queue",
-	files: "↑↓ move · ←→ fold · enter open in the browser · / filter names, tab: search content · esc back",
+	files: "↑↓ move · ←→ fold · enter read, annotate · o browser · / filter, tab: content",
 };
+
+/** How many rows of a document the plain-text fallback prints each second while the reader is open. */
+const PLAIN_READER_ROWS = 30;
+/** The reader's rows in colour (`paintStyled`): a heading and the note being typed bold, an annotation's row yellow; the gutter's bar cyan on selected lines, yellow on annotated ones. */
+const READER_TONES = { heading: [BOLD, BOLD_OFF], mark: [YELLOW, FG_OFF], prompt: [BOLD, BOLD_OFF] };
+const BAR_TONES = { select: [CYAN, FG_OFF], mark: [YELLOW, FG_OFF] };
 
 /** The issue statuses the GitHub tab's state column shows, derived from the feature's tickets. */
 const NEEDS_INFO = "needs-info";
@@ -464,9 +471,12 @@ function fitLines(lines, width) {
 	return max === Infinity ? lines : lines.map((line) => fit(line, max));
 }
 
-/** Sprinkle SGR codes over an already-clipped frame: inline tokens, the notice's lines, the details' search highlights, red cooldown rows, then reverse video over the cursor row, padded across the width. */
-function paint(lines, { cursor, redRows, highlight, noticeRows = [] }, width) {
+/** Sprinkle SGR codes over an already-clipped frame: inline tokens, the notice's lines, the details' search highlights, red cooldown rows, then reverse video over the cursor row, padded across the width. The reader's rows (`styles`) are painted by their own rule. */
+function paint(lines, { cursor, redRows, highlight, noticeRows = [], styles = null }, width) {
 	return lines.map((line, i) => {
+		// A document's text is not the dashboard's: none of its words is a status word.
+		const style = styles?.get(i);
+		if (style) return paintStyled(line, style, width);
 		let out = paintTokens(line, i === 0);
 		// A notice wrapped onto a second line: that one has no `»` of its own to be found by.
 		if (noticeRows.includes(i) && !line.startsWith("»")) out = `${YELLOW}${out}${FG_OFF}`;
@@ -478,6 +488,23 @@ function paint(lines, { cursor, redRows, highlight, noticeRows = [] }, width) {
 		}
 		return out;
 	});
+}
+
+/**
+ * One row of the reader in colour: its gutter (the cursor mark and the line number) dim, the
+ * bar after it by what it says, the text by its tone, and the cursor's rows in reverse video
+ * across the width.
+ */
+function paintStyled(line, style, width) {
+	const gutter = Math.min(style.gutter ?? 0, line.length);
+	const bar = style.bar && line.length > gutter ? 1 : 0;
+	const text = line.slice(gutter + bar);
+	const tone = READER_TONES[style.tone];
+	let out = gutter ? `${DIM}${line.slice(0, gutter)}${DIM_OFF}` : "";
+	if (bar) out += `${BAR_TONES[style.bar][0]}${line[gutter]}${BAR_TONES[style.bar][1]}`;
+	out += tone && text ? `${tone[0]}${text}${tone[1]}` : text;
+	if (style.cursor && Number.isFinite(width)) out = `${REVERSE}${out}${" ".repeat(Math.max(0, width - columns(line)))}${REVERSE_OFF}`;
+	return out;
 }
 
 /** A details line's `[query]` search highlights (GitHub #3) become reverse video in colour. */
@@ -519,9 +546,11 @@ function renderSized(state, height, width = Infinity) {
 	const noticeRows = header.slice(noticeFrom).map((_, i) => noticeFrom + i);
 	const footer = [footerKeys(state, tab, width), globalKeys(state, width)];
 	const room = height - header.length - footer.length;
-	const blank = room >= 2 ? 1 : 0;
+	// Under the reader a one-line notice takes the blank line's place: the text does not jump when one comes or goes.
+	const blank = room >= 2 && !(state.reader && noticeRows.length === 1) ? 1 : 0;
 	const bodyHeight = Math.max(0, room - blank);
-	const body = planOpen(state) ? planBody(state, bodyHeight, width) : tabBody(state, tab, bodyHeight, now);
+	// The reader takes the tab's place while a document is open in it, as the plan and the details do.
+	const body = state.reader ? readerBody(state.reader, bodyHeight, width) : planOpen(state) ? planBody(state, bodyHeight, width) : tabBody(state, tab, bodyHeight, now);
 	const lines = [...header, ...(blank ? [""] : []), ...body.lines, ...footer];
 	const cut = lines.length <= height ? lines : lines.slice(0, Math.max(0, height));
 	const offset = header.length + blank;
@@ -537,6 +566,7 @@ function renderSized(state, height, width = Infinity) {
 		tabs: head.spans,
 		highlight,
 		noticeRows,
+		styles: new Map((body.styles ?? []).filter((style) => visible(style.i)).map((style) => [offset + style.i, style])),
 	};
 }
 
@@ -586,7 +616,8 @@ function wrapLine(line, width, indent = null) {
 }
 
 /**
- * The footer's first line: the search prompt's keys while its query is being edited
+ * The footer's first line: the reader's keys while a document is open in it (`readerKeys`, whose
+ * second line takes `globalKeys`' place); the search prompt's keys while its query is being edited
  * (`search.editing`); the plan's keys while the dry-run's plan covers the tab; a kept search then
  * brings the tab's keys back, so `q` quits again (tui-polish/08) — except a kept details search,
  * whose real keys stay instead of the tab's: `enter` jumps to the next match and `esc` clears the
@@ -594,6 +625,7 @@ function wrapLine(line, width, indent = null) {
  * the cursor is on one it can start and the name fits the width.
  */
 function footerKeys(state, tab, width = Infinity) {
+	if (state.reader) return readerKeys(state.reader, width)[0];
 	if (state.search?.editing) return SEARCH_KEYS[state.search.scope] ?? SEARCH_KEYS.list;
 	if (planOpen(state)) return PLAN_KEYS;
 	if (keptTicketSearch(state)) return SEARCH_KEYS.kept;
@@ -610,6 +642,7 @@ function footerKeys(state, tab, width = Infinity) {
  * second press the line is that question's two answers.
  */
 function globalKeys(state, width = Infinity) {
+	if (state.reader) return readerKeys(state.reader, width)[1];
 	if (state.confirm?.type === "run-queue") return "r start the run · esc cancel";
 	const filter = state.featureFilter ?? null;
 	const live = Boolean(state.run?.live);
@@ -808,6 +841,8 @@ function renderPlain(state) {
 	if (stop) lines.push(stop);
 	if (state.notice) lines.push(`» ${state.notice}`);
 	lines.push("");
+	// A document open in the reader is the frame: a window of it, not the whole of it every second.
+	if (state.reader) return [...lines, ...readerBody(state.reader, PLAIN_READER_ROWS).lines, "", ...readerKeys(state.reader)];
 	if (state.details) lines.push(...renderDetails(state), "");
 	lines.push(...renderQueueSection(state, now), "", ...renderAgentsSection(state, now), "");
 	lines.push(...renderCooldowns(state.cooldowns ?? [], now), "", ...renderLog(state.log));

@@ -44,9 +44,10 @@ Usage:
                                 GitHub, Files (1–7, tab); n runs the selected ticket, r runs
                                 the queue (it shows what would start and asks for r again),
                                 s stops a live runner, x removes a STOP file, d opens the
-                                dry-run plan, p pauses a feature, a annotates the ticket or
-                                spec under the cursor in the browser, / searches, g
-                                dark-factory; Files lists the markdown files to open there
+                                dry-run plan, p pauses a feature, a opens the ticket or spec
+                                under the cursor to read and annotate it in the terminal (o:
+                                in the browser), / searches, g dark-factory; Files lists
+                                the markdown files to open the same way
   shiftwork annotate [<file.md> | <dir>] [--list | --search "<query>"] [--no-open] [--port <n>] [--dir <path>]
                                 Read a markdown file (a spec, a ticket, a doc) in the browser
                                 and mark it up: select text, then comment, question, delete,

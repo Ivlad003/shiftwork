@@ -13,7 +13,7 @@ npx shiftwork tui                                 # live dashboard: queue, agent
 npx shiftwork run --dry-run                       # which model/tier/thinking each ticket would get, and whether it gets a review (before or after it lands)
 npx shiftwork run --once                          # work one ticket
 npx shiftwork run                                 # work the frontier until nothing is left
-npx shiftwork annotate .scratch/signup/spec.md    # read a spec, a ticket or a doc in the browser and mark it up for an agent (a in the TUI)
+npx shiftwork annotate .scratch/signup/spec.md    # read a spec, a ticket or a doc in the browser and mark it up for an agent (a in the TUI does it in the terminal)
 npx shiftwork annotate --search "budget ran out"  # the places in the markdown files that answer it: typos forgiven, by meaning too with an embedding model
 ```
 

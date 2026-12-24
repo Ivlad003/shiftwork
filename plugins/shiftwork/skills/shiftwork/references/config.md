@@ -41,7 +41,7 @@
 | `npx shiftwork graph <feature>` | print the feature's tickets and Blocked-by edges as a Mermaid flowchart (status per node, missing blockers and cycles dashed); read-only |
 | `npx shiftwork skills` | print the skill catalog: each group in `skillGroups` with its skills' names and `SKILL.md` descriptions, missing paths, and the tiers that grant or preload it; the groups a ticket's `**Skills:**` line may name; read-only |
 | `npx shiftwork github labels [--create]` | check the dark-factory labels exist in the GitHub repo (`✔ exists` / `✖ missing`, exit 1 when any is missing); `--create` creates the missing ones with a colour and a description, never edits or deletes one |
-| `npx shiftwork tui` | live dashboard, tabs `1`–`7` (Queue, Agents, Cooldowns, Log, Resolved, GitHub, Files): ↑↓ · ←→ fold · enter details · n run the ticket under the cursor · p pause · `/` search · r run the queue (shows what would start, `r` again starts it) · s stop the live runner · x remove a STOP file · d dry-run plan · f filter · g dark-factory · q quit; mouse clicks and wheel. `(no Verify)` on a row: an open ticket only a human can check |
+| `npx shiftwork tui` | live dashboard, tabs `1`–`7` (Queue, Agents, Cooldowns, Log, Resolved, GitHub, Files): ↑↓ · ←→ fold · enter details · n run the ticket under the cursor · p pause · a read and annotate the document under the cursor in the terminal (o: in the browser) · `/` search · r run the queue (shows what would start, `r` again starts it) · s stop the live runner · x remove a STOP file · d dry-run plan · f filter · g dark-factory · q quit; mouse clicks and wheel. `(no Verify)` on a row: an open ticket only a human can check |
 
 In pi: `/shift` (frontier), `/shift run`, `/shift stop`.
 

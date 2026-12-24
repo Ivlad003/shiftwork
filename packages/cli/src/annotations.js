@@ -23,7 +23,7 @@ export const ANNOTATION_ACTIONS = {
 };
 
 /** Types that say nothing without a note. */
-const NOTE_REQUIRED = new Set(["comment", "question", "replace"]);
+export const NOTE_REQUIRED = new Set(["comment", "question", "replace"]);
 
 export const BLOCK_START = "<!-- shiftwork:annotations -->";
 export const BLOCK_END = "<!-- /shiftwork:annotations -->";

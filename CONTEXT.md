@@ -165,12 +165,16 @@ The ordered list of models, from different providers, that a tier falls back thr
 _Avoid_: fallback list, pool
 
 **Annotation**:
-A reader's typed mark on a markdown document for an agent to act on: a comment, a question, a delete, a verify, an unclear or a replace, with the lines and the quoted text it is about, or a note on the whole document. Made in the page `shiftwork annotate` opens.
+A reader's typed mark on a markdown document for an agent to act on: a comment, a question, a delete, a verify, an unclear or a replace, with the lines and the quoted text it is about, or a note on the whole document. Made in the page `shiftwork annotate` opens, or in the TUI's reader.
 _Avoid_: review (that is the review shift), review comment, feedback, markup, highlight
 
 **Annotations block**:
 The part of a document that holds its annotations: one block at its end between `<!-- shiftwork:annotations -->` markers, under `## Comments` in a ticket. An agent acts on an item and deletes it; an empty block is deleted. The same markers inside a fenced code block are an example of a block, not one.
 _Avoid_: review file, sidecar, comments (those are a ticket's `## Comments`)
+
+**Reader**:
+The TUI's view of one markdown document, in place of a tab's list: its source lines, numbered, with its annotations under the lines they are about. Annotations are made there with the keyboard and written to the annotations block at once; it needs no server and no browser.
+_Avoid_: viewer, pager, preview, annotate page (that is the browser page of `shiftwork annotate`)
 
 **Embedding model**:
 The model that turns text into vectors for the search by meaning of `shiftwork annotate`, named in the config's `embeddings`. It ranks places in the markdown files; it works no shift and is in no tier.

@@ -1275,9 +1275,32 @@ test("decodeKeys: each key, and several keys arriving in one chunk", () => {
 	assert.deepEqual(decodeKeys("\x1b[B\x1b[Bn"), ["down", "down", "n"]);
 	assert.deepEqual(decodeKeys("\x1b[Ak\r"), ["up", "k", "enter"]);
 	assert.deepEqual(decodeKeys(Buffer.from("\tj\x7f")), ["tab", "j", "backspace"]);
+	// The page keys and the ends of a list, as the terminals spell them.
+	assert.deepEqual(decodeKeys("\x1b[5~\x1b[6~"), ["pageup", "pagedown"]);
+	assert.deepEqual(decodeKeys("\x1b[H\x1b[F\x1bOH\x1bOF\x1b[1~\x1b[4~"), ["home", "end", "home", "end", "home", "end"]);
+	// On the kitty protocol a held arrow repeats with its event spelled out: each repeat is the key
+	// again, its release is no key, and with Ctrl or Alt it is another key.
+	assert.deepEqual(decodeKeys("\x1b[B\x1b[1;1:2B\x1b[1;1:2B\x1b[1;1:3B"), ["down", "down", "down"]);
+	assert.deepEqual(decodeKeys("\x1b[1;1:1A\x1b[1;129:2A\x1b[1;2D"), ["up", "up", "left"]); // a press spelled out, Num Lock on, Shift
+	assert.deepEqual(decodeKeys("\x1b[6;1:2~\x1b[6;1:3~\x1b[5;5~\x1b[1;3C\x1b[1;1:2H"), ["pagedown", "home"]);
 	// Unknown escape sequences are consumed, not decoded into garbage keys.
-	assert.deepEqual(decodeKeys("\x1b[5~n"), ["n"]);
+	assert.deepEqual(decodeKeys("\x1b[15~n\x1b[<0;10;5M\x1b[I"), ["n"]);
 	assert.deepEqual(decodeKeys("\x1b[1;5Aq"), ["q"]);
+});
+
+test("decodeKeys: a bracketed paste is one key with its text, never its letters and line breaks as keys", () => {
+	assert.deepEqual(decodeKeys("\x1b[200~rr\nq dq\x1b[201~"), ["paste:rr\nq dq"]);
+	assert.deepEqual(decodeKeys("a\x1b[200~two\rlines\x1b[201~\r"), ["a", "paste:two\rlines", "enter"]);
+	assert.deepEqual(decodeKeys("\x1b[200~\x1b[201~x"), ["x"]); // an empty paste is no key
+	assert.deepEqual(decodeKeys("\x1b[200~cut short"), ["paste:cut short"]); // no end marker: the rest is the paste
+	// Outside a prompt a paste does nothing: its "r r" starts no run.
+	const idleView = { tab: "queue", run: null, features: [], featureFilter: null, notice: null, dryRun: null };
+	const pasted = reduceKey(idleView, "paste:rr", { run: null, tickets: [], frontier: [] });
+	assert.deepEqual(pasted.effects, []);
+	assert.equal(pasted.state.confirm ?? null, null);
+	// In the search prompt it is the query's text, on one line.
+	const typing = reduceKey(reduceKey(idleView, "/", { run: null, tickets: [] }).state, "paste:pay\nrefund", { run: null, tickets: [] });
+	assert.equal(typing.state.search.query, "pay refund");
 });
 
 test("decodeKeys: kitty keyboard-protocol CSI-u sequences (pi-tui's ProcessTerminal sends them)", () => {

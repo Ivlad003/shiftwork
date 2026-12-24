@@ -533,7 +533,7 @@ A block shown inside a fenced code block — like the example above — is the d
 
 When you open the page again after the document changed, each annotation finds its quote again and takes the new line numbers at the next save. One whose text is gone stays in the list, marked as no longer where it was, until you remove it.
 
-In the TUI, `a` on a ticket row opens that ticket in the page, and on a feature row its `spec.md`; the notice shows the address. That page has no Done button and stops when the TUI quits.
+In the TUI the same annotations are made without the browser: `a` on a ticket row opens that ticket, and on a feature row its `spec.md`, in [the TUI's reader](#what-the-tui-does). `o` opens it in the page instead; the notice shows the address. That page has no Done button and stops when the TUI quits.
 
 The page is for this machine only: the server listens on `127.0.0.1`, answers only requests addressed to that address, writes only what the page itself sends, and reads only markdown files under the repo root (2 MB at most each). The page loads nothing from the network. Marks in the text are painted with the CSS Custom Highlight API (current Chrome, Edge, Safari and Firefox); an older browser shows them in the list only. Images are shown as their alt text, and raw HTML as text.
 
@@ -569,13 +569,13 @@ Seven full-screen tabs (`1`–`7`, or `tab` to cycle): **Queue**, **Agents**, **
 
 | Tab | It shows | Keys |
 |---|---|---|
-| Queue | Features as folders (`▾ parallel 2/6 done · 2 next · 1 needs you`, zero parts omitted; `⏸` while the feature is paused) with their tickets — a fixed-width status column, then the number and title — except the fully resolved ones, which move to the Resolved tab. A feature row also shows the feature's live workers, collapsed or not: `● 12 glm-5.3` for one, `● 2 agents (12 glm-5.3, 03 grok-4.7)` for several, `● 12 pid 4242` for a ticket held by another runner's live claim. Above the list, the queue in one line: `Queue: 3/8 done · 2 next · 1 working · 1 waits · 1 needs you` (`Queue · feature pay: …` under a filter). `(no Verify)` after a ticket's number marks an open ticket that only a human can check. An empty Queue says why: no tickets yet (with the first ticket's file), all done (`press 5 for the Resolved tab`), no match for the search, or no tickets in the filtered feature | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `n` run the ticket under the cursor (the footer names it: `n run pay/01`) · `p` pause/resume the feature · `a` annotate · `esc` back |
+| Queue | Features as folders (`▾ parallel 2/6 done · 2 next · 1 needs you`, zero parts omitted; `⏸` while the feature is paused) with their tickets — a fixed-width status column, then the number and title — except the fully resolved ones, which move to the Resolved tab. A feature row also shows the feature's live workers, collapsed or not: `● 12 glm-5.3` for one, `● 2 agents (12 glm-5.3, 03 grok-4.7)` for several, `● 12 pid 4242` for a ticket held by another runner's live claim. Above the list, the queue in one line: `Queue: 3/8 done · 2 next · 1 working · 1 waits · 1 needs you` (`Queue · feature pay: …` under a filter). `(no Verify)` after a ticket's number marks an open ticket that only a human can check. An empty Queue says why: no tickets yet (with the first ticket's file), all done (`press 5 for the Resolved tab`), no match for the search, or no tickets in the filtered feature | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `n` run the ticket under the cursor (the footer names it: `n run pay/01`) · `p` pause/resume the feature · `a` read and annotate · `o` the same in the browser · `esc` back |
 | Agents | One row per running shift: ticket, model, tier, shift/attempt (`advisor call` for an advisor call), tokens, cost, turns, context fill, budget, elapsed | `↑↓`/`j k` move · `enter` opens that agent's log |
 | Cooldowns | Active provider cooldowns and time left | `↑↓`/`j k` move |
 | Log | Tail of the selected agent's shift log (else the first live worker's) | `↑↓`/`j k` move |
-| Resolved | The features whose tickets are all resolved, with the same rows (folders, tickets), cursor, fold and `enter` → details as the Queue; `n` there is refused — the ticket's status is resolved | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `a` annotate · `esc` back |
+| Resolved | The features whose tickets are all resolved, with the same rows (folders, tickets), cursor, fold and `enter` → details as the Queue; `n` there is refused — the ticket's status is resolved | `↑↓`/`j k` move · `←→` collapse/expand · `enter` details · `a` read and annotate · `o` the same in the browser · `esc` back |
 | GitHub | The issues `run --dark-factory` imported (`.shiftwork/shiftwork-github.json`): `#<N> <title> · <feature> · <state>`, where the state — planning, working, needs-info, done, closed — comes from the feature's tickets, plus the time of the last sync | `↑↓`/`j k` move · `enter` opens the issue's feature in the Queue tab |
-| Files | The repo's markdown files as a tree — directories closed at first, each with its file count (`▸ docs/ 14`); `node_modules`, `.git` and dot-directories other than `.scratch` are left out. With a name filter: the matching files, flat. After a content search: the places it found, `path:line · heading · text` | `↑↓`/`j k` move · `←→` close/open a directory · `enter` open a directory, or the file in the browser · `a` the same for a file · `/` filter by name, `tab` there: search the content · `esc` back |
+| Files | The repo's markdown files as a tree — directories closed at first, each with its file count (`▸ docs/ 14`); `node_modules`, `.git` and dot-directories other than `.scratch` are left out. With a name filter: the matching files, flat. After a content search: the places it found, `path:line · heading · text` | `↑↓`/`j k` move · `←→` close/open a directory · `enter` open a directory, or the file in the reader · `a` the same for a file · `o` the file in the browser · `/` filter by name, `tab` there: search the content · `esc` back |
 
 Every tab also: `r` run the queue · `s` stop the live runner with handoff · `x` remove a `STOP` file · `d` dry-run plan · `f` filter by feature · `g` toggle dark-factory (starts `shiftwork run --dark-factory` detached when no runner is live, writes STOP when one is) · `q` quit. The footer's last line names what each does now: `r run the queue (3 ready)`, or `r run feature pay (1 ready)` under a filter; `s stop the runner (pid 4242)` while one is live.
 
@@ -599,11 +599,42 @@ Every tab also: `r` run the queue · `s` stop the live runner with handoff · `x
 
 The details view opens with the same label on its first line, plus a `Reason:` line for a needs-you ticket.
 
-`/` opens a **search prompt** (the header shows it on its own line as `/ <query> · <scope>`, and the footer swaps in the search keys while you type — a kept list filter brings the tab's keys back, a kept details search keeps its own: `enter next match · esc clear`). On the Queue or Resolved tab it filters the list to tickets whose number or title contains the query — case-insensitive — keeping their feature rows and clamping the cursor to what is left; `tab` toggles the scope between all features and the feature under the cursor when the prompt opened, `enter` stops typing and keeps the filter, `esc` clears it. With a ticket's details open, `/` searches inside the details instead: every match is highlighted (`[…]` brackets, reverse video in colour); `enter` first stops typing and keeps the search (the footer says `enter keep` while you type), and `enter` again scrolls to the next match. While you type, letters — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits included — go into the query, not their usual commands; Ctrl-C still quits.
+`/` opens a **search prompt** (the header shows it on its own line as `/ <query> · <scope>`, and the footer swaps in the search keys while you type — a kept list filter brings the tab's keys back, a kept details search keeps its own: `enter next match · esc clear`). On the Queue or Resolved tab it filters the list to tickets whose number or title contains the query — case-insensitive — keeping their feature rows and clamping the cursor to what is left; `tab` toggles the scope between all features and the feature under the cursor when the prompt opened, `enter` stops typing and keeps the filter, `esc` clears it. With a ticket's details open, `/` searches inside the details instead: every match is highlighted (`[…]` brackets, reverse video in colour); `enter` first stops typing and keeps the search (the footer says `enter keep` while you type), and `enter` again scrolls to the next match. While you type, letters — `n`, `r`, `s`, `d`, `f`, `p`, `q` and digits included — go into the query, not their usual commands, and a pasted text goes in whole; Ctrl-C still quits.
 
-The **Files** tab opens any markdown file of the repo in that page, not only tickets and specs. `/` there filters the files by name as you type: every word must be in the path, as typed, mistyped (`giude`), or as letters of the file's name in order (`gdmd`); `enter` keeps the filter and the next `enter` opens the file under the cursor. `tab` in the prompt switches it to the files' content: type a query and press `enter`, and the tab lists the places that answer it, the best first — the **Best matches** search of `shiftwork annotate`, typos forgiven, by meaning too when `embeddings` is set (the head line says `by words` or `by words and meaning (<model>)`, and how a mistyped query was read). `enter` on a place opens its file at that line; `esc` goes back to the tree.
+The **Files** tab opens any markdown file of the repo in the reader, not only tickets and specs. `/` there filters the files by name as you type: every word must be in the path, as typed, mistyped (`giude`), or as letters of the file's name in order (`gdmd`); `enter` keeps the filter and the next `enter` opens the file under the cursor. `tab` in the prompt switches it to the files' content: type a query and press `enter`, and the tab lists the places that answer it, the best first — the **Best matches** search of `shiftwork annotate`, typos forgiven, by meaning too when `embeddings` is set (the head line says `by words` or `by words and meaning (<model>)`, and how a mistyped query was read). `enter` on a place opens its file at that line; `esc` goes back to the tree.
 
-`a` on the Queue or Resolved tab opens the document under the cursor — a ticket row's ticket, a feature row's `spec.md` — in the browser, to read and annotate it ([`shiftwork annotate`](#reading-and-annotating-a-document-shiftwork-annotate)); the notice shows the page's address, and the page stops when the TUI quits.
+**The reader.** `a` on the Queue or Resolved tab opens the document under the cursor — a ticket row's ticket, a feature row's `spec.md` — in the TUI itself, in place of the list; `enter` on a file of the Files tab does the same for any markdown file. It makes the annotations [`shiftwork annotate`](#reading-and-annotating-a-document-shiftwork-annotate) makes, without the browser: no server, nothing to press at the end, each one written to the same block in the file at once.
+
+```
+.scratch/pay/issues/01-refund.md · L5/9 · 1 annotation: n next, N previous
+   1   # 01: Refunds
+   2
+   3 ┃ **Status:** ready-for-agent
+   4 ┃ **Type:** code
+   5 ┃ **Blocked by:** None
+>    ↳ question · L3–5: Is this still so?
+   6
+   7   - [ ] A second request is refused.
+c comment · q question · d delete · v verify · u unclear · r replace
+↑↓ move · f b page · space select · w document note · o browser · esc back
+```
+
+The reader shows the file as it is written, its lines numbered and wrapped to the width. An annotation sits under the last line it is about, and a bar in the margin marks its lines.
+
+| Key | It does |
+|---|---|
+| `↑↓`/`j k` · `f` `b` · `g` `G` | Move the cursor a row, a page forward or back, to the first or last line. The wheel moves it too |
+| `n` · `N` | Jump to the next or the previous annotation |
+| `c` `q` `d` `v` `u` `r` | Mark the cursor's line: comment, question, delete, verify, unclear, replace — the page's keys. `d`, `v` and `u` are saved at once; `c`, `q` and `r` first ask for their note on the last line of the screen: type it, `enter` saves it, `esc` drops it |
+| `space` | Start a selection on the cursor's line: move to the last line, then press the type key. Empty lines at its ends are left out. `space` again, or `esc`, drops it |
+| `w` | A comment on the whole document |
+| `e` (or `enter`) · `x` | On an annotation's row: edit its note · remove it |
+| `o` | Open the same document in the browser page, at the cursor's line. From a list row `o` does it without the reader. The notice shows the page's address; the page has no Done button and stops when the TUI quits |
+| `esc` | Back to the list |
+
+While the reader is open every key is its own: `r`, `d`, `q` and the digits mark or type; they do not run, plan, quit or switch tabs. Ctrl-C quits. A pasted text goes into the note whole, on one line, and outside a prompt a paste does nothing: its letters are never commands.
+
+An annotation made here quotes the plain text of its lines, so the page finds it in the same place; one made in the page shows here under its lines, and one whose text is gone says so. A save meets annotations written meanwhile — a browser tab, an agent that deleted the items it acted on — the way the page's does: both lists are kept. When a save fails, the annotation stays in the reader, the head line says `NOT SAVED` and the notice says why; `esc` tries again, and only a second `esc` leaves without it (Ctrl-C asks the same way). A ticket a live runner holds opens read-only: the file is the runner's until the shift ends.
 
 The TUI only watches, starts and stops runs, pauses or resumes features, and opens a document to annotate. Models, tiers, routing and budgets are edited in `.shiftwork/shiftwork.json`; the next ticket picks up the changes.
 
