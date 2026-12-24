@@ -1,6 +1,6 @@
 {
   "name": "shiftwork",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Shiftwork: autonomous coding agents working in shifts - a fresh context per ticket, model handoff on budgets and provider limits (pi, Claude Code, Codex, OpenCode). The CLI, the pi extension and the core library in one package.",
   "license": "MIT",
   "author": "ivlad003 <ivlad003@gmail.com>",
