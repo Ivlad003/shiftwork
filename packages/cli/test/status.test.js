@@ -139,3 +139,37 @@ test("status prints a per-feature table with last route", async () => {
 	assert.match(stdout, /\|\s*02\s*\|\s*Second\s*\|\s*ready-for-agent\s*\|\s*\|/);
 	assert.match(stdout, /other[\s\S]*\|\s*01\s*\|\s*Other\s*\|\s*ready-for-agent\s*\|/);
 });
+
+test("status starts with the queue in one line, before the frontier and the table", async () => {
+	const root = await repo({
+		"f/01-base.md": t("01", "Base", "**Verify:** `npm test`"),
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n",
+		"f/03-ask.md": "# 03: Ask\n\n**Blocked by:** None (can start immediately)\n\n**Status:** needs-info\n",
+		"g/01-done.md": "# 01: Done\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
+	});
+	const { stdout } = await exec(["status", "--dir", root]);
+	const lines = stdout.split("\n");
+	assert.equal(lines[0], "4 tickets · 1 ready · 1 blocked · 1 needs-info · 1 resolved");
+	assert.ok(stdout.indexOf("→ f/01") < stdout.indexOf("| NN | title |"), "the frontier comes before the tables");
+	assert.doesNotMatch(stdout, /no Verify/, "every open ticket here has a Verify line");
+});
+
+test("status marks an open ticket with no Verify line, and says what the mark means once", async () => {
+	const root = await repo({
+		"f/01-bare.md": t("01", "Bare"),
+		"f/02-checked.md": t("02", "Checked", "**Verify:** `npm test`"),
+		"f/03-done.md": "# 03: Done\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
+	});
+	const { stdout } = await exec(["status", "--dir", root]);
+	assert.match(stdout, /^→ f\/01 {2}\[ready-for-agent\] {2}Bare {2}\(no Verify\)$/m);
+	assert.match(stdout, /^→ f\/02 {2}\[ready-for-agent\] {2}Checked$/m);
+	assert.doesNotMatch(stdout, /Done {2}\(no Verify\)/, "a resolved ticket needs no gate any more");
+	assert.equal(stdout.split("\n").filter((line) => line.startsWith("(no Verify): the shift ends needs-info")).length, 1);
+});
+
+test("status says when a STOP file would end a run at once", async () => {
+	const root = await repo({ "f/01-base.md": t("01", "Base") });
+	assert.doesNotMatch((await exec(["status", "--dir", root])).stdout, /STOP file/);
+	await writeFile(join(root, "STOP"), "stop\n");
+	assert.match((await exec(["status", "--dir", root])).stdout, /STOP file in the repo root: a run stops at once while it is there \(delete STOP to run\)/);
+});

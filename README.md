@@ -39,6 +39,19 @@ npx shiftwork@latest init --model anthropic/claude-sonnet-4-5
 npx shiftwork@latest run --dry-run
 ```
 
+`init` ends with the next steps. A ticket is a Markdown file; the smallest one the runner works is `.scratch/<feature>/issues/01-<slug>.md`:
+
+```markdown
+# 01: <what to build, in one line>
+
+**Status:** ready-for-agent
+**Verify:** `<a command that passes when the work is done, e.g. npm test>`
+
+- [ ] <one thing that is true when it is done>
+```
+
+`run --dry-run` then shows the route it would take and spends nothing, `run` works it, and `tui` shows it live.
+
 Needs Node ≥ 22 and [pi](https://pi.dev) (`npm i -g @earendil-works/pi-coding-agent`). Or install the CLI once: `npm i -g shiftwork`.
 
 ## Packages

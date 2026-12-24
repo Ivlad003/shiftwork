@@ -15,7 +15,8 @@ Usage:
 
 Keys: 1–7 and tab switch tabs · ↑↓/j k move · ←→ fold · enter opens details
 (an agent's log, or an issue's feature in the Queue, or on the Resolved tab
-if the feature is done) · n runs the selected ticket (refused with
+if the feature is done) · n runs the selected ticket alone — the footer names
+it (n run pay/01) while the cursor is on one it can start (refused with
 feature <f> is paused (p resumes it) while its feature is paused) · p pauses
 or resumes the feature under the cursor — its folder row or one of its
 ticket rows (the notice says ⏸ <f> paused / ▶ <f> resumed; the next frame,
@@ -29,8 +30,20 @@ name as you type, and tab in the prompt turns it into a search of their content,
 run on enter — the places that answer the query, the best first, a mistyped word
 forgiven (and by meaning too when an embedding model is set, see shiftwork
 annotate --help); enter on a place opens its file at that line
-· r starts a detached runner (a second r while one is live is refused) · s writes
-STOP so the runner hands off and stops · d shows a dry-run · f cycles the feature
+· r runs the whole queue (under a feature filter, that feature) in a detached
+runner, and asks first: the first r says what it would start (how many tickets
+are ready, which goes first, how many wait behind), r again starts it, esc or
+any other key cancels; the footer says the same before you press it
+(r run the queue (2 ready)); a second r while a runner is live is refused
+· s stops the live runner: it writes STOP so the runner hands off and stops;
+with no runner live it writes nothing, as shiftwork stop
+· while a STOP file is in the repo root no run can start: a line under the
+header says so for as long as the file is there (! STOP file in the repo root:
+no run can start · x removes it), r, n and g are refused with the same way out,
+and x removes the file (not while a runner is still stopping on it)
+· d plans the queue (a dry-run, nothing starts) and opens the plan over the tab,
+each route wrapped to the width: ↑↓ scroll it, esc closes it, f plans the next
+filter; a ticket's details keep its Route line · f cycles the feature
 filter · g toggles dark-factory (starts run --dark-factory detached when no
 runner is live, writes STOP when one is; the header shows dark-factory while it
 runs) · / opens a search prompt: on the Queue or Resolved tab it filters the list
@@ -62,11 +75,23 @@ will take the frontier · ⧗ waits 01, 03 — blocked by unresolved tickets, on
 the unresolved ones listed · ? needs you — needs-info; the details view shows
 the reason from the last shift report · ✋ for human — ready-for-human ·
 ○ triage — needs-triage · ✔ done — resolved · ✖ wontfix · ⏸ paused — its feature
-is paused (p resumes it). A feature row
-counts its tickets: \`2/6 done · 2 next · 1 needs you\`, zero parts omitted. The
+is paused (p resumes it). A ready ticket with no Verify line carries
+(no Verify) after its number: a shift on it can only end needs-info for a
+human to check, and its details say how to add the line. A feature row
+counts its tickets: \`2/6 done · 2 next · 1 needs you\`, zero parts omitted, and
+the Queue tab opens with the same count for the whole queue (or the filtered
+feature): \`Queue: 3/8 done · 2 next · 1 waits · 1 needs you\`. An empty Queue
+says why: no tickets yet (with the smallest ticket to write), all done (press 5
+for the Resolved tab), or nothing matches the search. The
 details view's first line carries the same label, plus the reason line for a
 needs-you ticket. --once and the plain-text fallback print the same words
 without colour.
+
+On a narrow terminal the header gives up the date, then the name and version,
+then the seconds, then the tab words (3 Cool, 5 Done, 6 GH), then every word
+but the open tab's — the tab numbers, which are the keys, stay. At 80 columns
+all seven tabs are whole. A notice too long for the width wraps onto a second
+line.
 
 The interactive view is built on @earendil-works/pi-tui (TuiAltScreen, or TUI on
 older pi-tui), resolved
@@ -317,7 +342,7 @@ function singleFlight(run) {
 async function fallback(root, error) {
 	const reason = error?.message ? ` (${error.message})` : "";
 	process.stdout.write(
-		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–7 tabs · n run this · p pause · a annotate · r run · s stop · d dry-run · f filter · g dark-factory · q quit)\n`,
+		`shiftwork tui: pi's TUI library not found${reason}, plain-text mode (1–7 tabs · n run ticket · p pause · a annotate · r run queue (asks first) · s stop · x remove STOP · d dry-run · f filter · g dark-factory · q quit)\n`,
 	);
 	let last = null;
 	const paint = () => {

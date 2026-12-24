@@ -29,15 +29,18 @@ const MAX_BODY = 4 * 1024 * 1024;
  *
  * It listens on 127.0.0.1 and answers only requests addressed to that address (a page on
  * another site cannot reach it by a rebound name), and writes only for same-origin JSON
- * requests. `onDone` runs when the reader presses Done (without it the page has no Done button);
- * `onSave(path)` runs after each save. `search` is the ranked search to answer with
+ * requests. `onDone` runs when the reader presses Done (without it the page has no Done button),
+ * once the page has its answer: how many annotations there are, in how many documents, and their
+ * text for an agent — of the documents `printed()` gives (what the command is about to print),
+ * else of every file — so the page can say what was written and still hand it over after this
+ * server has stopped. `onSave(path)` runs after each save. `search` is the ranked search to answer with
  * (annotate-search.js), when the caller keeps one; else the server makes its own, with the
  * embedding model the config names (`embeddings`: null for none), and closes it with itself.
  *
- * @param {{ root: string, port?: number, onDone?: () => void, onSave?: (path: string) => void, search?: ReturnType<typeof createDocSearch>, embeddings?: object | null }} options
+ * @param {{ root: string, port?: number, onDone?: () => void, printed?: () => Promise<{ path: string, annotations: object[] }[]>, onSave?: (path: string) => void, search?: ReturnType<typeof createDocSearch>, embeddings?: object | null }} options
  * @returns {Promise<{ url: string, port: number, docUrl: (path?: string, at?: { line?: number }) => string, close: () => Promise<void> }>}
  */
-export async function startAnnotateServer({ root, port = 0, onDone, onSave, search, embeddings } = {}) {
+export async function startAnnotateServer({ root, port = 0, onDone, printed, onSave, search, embeddings } = {}) {
 	let origins = new Set();
 	const docs = search ?? createDocSearch(root, { embeddings: embeddings === undefined ? await loadEmbeddingsConfig(root) : embeddings });
 	const server = createServer((request, response) => {
@@ -84,10 +87,12 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave, sear
 			}
 			case "GET /api/export":
 				return send(response, 200, { text: formatForAgent(await collectAnnotations(root, path)) });
-			case "POST /api/done":
-				send(response, 200, { ok: true });
-				onDone?.();
-				return;
+			case "POST /api/done": {
+				const documents = (await (printed?.() ?? collectAnnotations(root))).filter((d) => d.annotations.length);
+				const annotations = documents.reduce((sum, d) => sum + d.annotations.length, 0);
+				// The command ends, and this server with it, only after the page has its answer.
+				return send(response, 200, { ok: true, annotations, documents: documents.length, text: formatForAgent(documents) }, undefined, () => onDone?.());
+			}
 			default:
 				return send(response, 404, { error: `no such route: ${route}` });
 		}
@@ -116,11 +121,12 @@ export async function startAnnotateServer({ root, port = 0, onDone, onSave, sear
 	};
 }
 
-function send(response, status, body, type = "application/json; charset=utf-8") {
-	if (response.headersSent) return;
+/** Answer `body` (JSON unless it is a buffer); `after` runs once the answer has been handed to the socket. */
+function send(response, status, body, type = "application/json; charset=utf-8", after) {
+	if (response.headersSent) return after?.();
 	const data = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
 	response.writeHead(status, { ...HEADERS, "Content-Type": type, "Content-Length": data.length });
-	response.end(data);
+	response.end(data, after);
 }
 
 async function readJson(request) {

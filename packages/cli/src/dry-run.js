@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
 	advisorArm,
 	buildFocus,
+	chosenTicket,
+	detectTracker,
 	failureReason,
 	focusArm,
 	focusSummary,
@@ -23,6 +25,7 @@ import {
 } from "./core/index.js";
 import { worktreesOn } from "./git.js";
 import { createJevClassifier } from "./jev.js";
+import { emptyFrontierLines, needsManualCheck, NO_VERIFY_HINT } from "./queue-summary.js";
 
 /**
  * Plan each frontier ticket, classifying untyped ones, and print the route. Spends nothing besides
@@ -32,11 +35,21 @@ import { createJevClassifier } from "./jev.js";
  * (for `ticketHead`) are what the focus column reads; without `root` it reads the current
  * directory. `worktrees` says whether tickets run in worktrees, which the advisor column needs
  * (default: unless the config sets `worktree.enabled: false`; `collectDryRunLines` asks git).
+ *
+ * With nothing to plan it says why the frontier is empty and what would fill it
+ * (`emptyFrontierLines`: from `listed`, the live `claims`, the tracker's `kind` and the
+ * `--feature` filter). A ticket with no verify gate gets `verify=manual`, explained once under
+ * the listing. `detail: true` (one chosen ticket, `--ticket`) adds the gate's commands under the
+ * route.
  */
-export async function dryRunFrontier({ root, tickets, listed = [], tracker, config, cooldowns = [], classifyTicket, log = console.log, worktrees }) {
-	if (!tickets.length) log("Nothing to do: the frontier is empty.");
+export async function dryRunFrontier({ root, tickets, listed = [], tracker, config, cooldowns = [], classifyTicket, log = console.log, worktrees, claims = [], kind, feature, detail = false }) {
+	if (!tickets.length) {
+		log("Nothing to do: the frontier is empty.");
+		for (const line of emptyFrontierLines({ tickets: listed, frontier: [], claims }, { feature, tracker: kind })) log(line);
+	}
 	// The skill catalog and the ADRs, read once for every ticket's focus column.
 	const shared = {};
+	const manual = tickets.filter(needsManualCheck);
 	for (const ticket of tickets) {
 		const classification = await classifyUntyped(ticket, config, classifyTicket);
 		// One ticket the planner refuses (an unknown skill group, a model outside the config) is one
@@ -50,8 +63,11 @@ export async function dryRunFrontier({ root, tickets, listed = [], tracker, conf
 		}
 		// A waiting route prints no columns: its focus is read when it routes.
 		const focus = route.wait ? undefined : await focusColumn(config, ticket, { root, listed, tracker, classification, shared });
-		log(formatDryRunLine(ticket, route, { review: reviewColumn(config, ticket, route), dual: dualColumn(config, ticket, route), focus, advisor: advisorColumn(config, ticket, route, { worktrees }) }));
+		log(formatDryRunLine(ticket, route, { review: reviewColumn(config, ticket, route), dual: dualColumn(config, ticket, route), focus, advisor: advisorColumn(config, ticket, route, { worktrees }), verify: needsManualCheck(ticket) ? "manual" : undefined }));
+		if (detail && !needsManualCheck(ticket)) log(`  verify: ${ticket.verify.join(" · ")}`);
 	}
+	// Said before a shift is paid for: without a gate the runner cannot resolve the ticket itself.
+	if (manual.length) log(`verify=manual (${manual.map((t) => `${t.feature}/${t.number}`).join(", ")}): no Verify commands, so ${NO_VERIFY_HINT}`);
 }
 
 /** The review column of a dry-run line: the review tier and where it runs, "no",
@@ -151,18 +167,20 @@ export async function classifyUntyped(ticket, config, classifyTicket) {
 }
 
 /** The optional columns of a dry-run line, in the order they print. */
-const COLUMNS = ["review", "dual", "focus", "advisor"];
+const COLUMNS = ["review", "dual", "focus", "advisor", "verify"];
 
 /**
- * One dry-run line: the ticket's route, then its `review=`, `dual=`, `focus=` and `advisor=`
- * columns, each left out when undefined, then its title. A waiting route prints when it frees up.
+ * One dry-run line: the ticket's route, then its `review=`, `dual=`, `focus=`, `advisor=` and
+ * `verify=` columns, each left out when undefined, then its title. A waiting route prints when it
+ * frees up.
  *
- * `columns` is `{ review, dual, focus, advisor }`. A string or undefined in its place keeps the
- * older form: the review column third and the dual column fourth.
+ * `columns` is `{ review, dual, focus, advisor, verify }` (`verify` is `manual` for a ticket with
+ * no verify gate, else left out). A string or undefined in its place keeps the older form: the
+ * review column third and the dual column fourth.
  *
  * @param {{ feature: string, number: string, type?: string, title?: string }} ticket
  * @param {Record<string, any>} route
- * @param {{ review?: string, dual?: string, focus?: string, advisor?: string } | string} [columns]
+ * @param {{ review?: string, dual?: string, focus?: string, advisor?: string, verify?: string } | string} [columns]
  * @param {string} [dual] the dual column, in the older form only
  * @returns {string}
  */
@@ -192,8 +210,12 @@ const BUDGET_PARTS = [
  * away from the user's real pi agent dir in tests; `worktrees: false` (no worktrees for the run:
  * `--no-worktree`, `worktree.enabled: false`, or unset outside a git repo) leaves out the advisor
  * column. Without `worktrees` it is decided as the run decides it (`worktreesOn`), no flags given.
+ *
+ * `ticket` (`--ticket <feature>/<NN>`) plans that one ticket, checked as the run checks it
+ * (core's `chosenTicket`): one that is not on the frontier rejects with the run's own reason,
+ * so the plan never shows work the run would refuse.
  */
-export async function collectDryRunLines(root, { feature, config, agentDir, worktrees } = {}) {
+export async function collectDryRunLines(root, { feature, ticket, config, agentDir, worktrees } = {}) {
 	agentDir ??= process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 	config ??= validateConfig({
 		...(await loadConfig(root, agentDir)),
@@ -201,11 +223,28 @@ export async function collectDryRunLines(root, { feature, config, agentDir, work
 	});
 	worktrees ??= await worktreesOn(root, config);
 	const tracker = await openRepoTracker(root, config);
-	const all = (await tracker.list()).filter((t) => !feature || t.feature === feature);
-	const tickets = (await tracker.frontier()).filter((t) => !feature || t.feature === feature);
+	const chosen = ticket ? await chosenTicket(tracker, ticket) : null;
+	// Every ticket the tracker lists: a ticket's blockers for its focus column, and what an empty plan explains.
+	const listed = await tracker.list();
+	const tickets = chosen ? [chosen] : (await tracker.frontier()).filter((t) => !feature || t.feature === feature);
 	const cooldowns = await openCooldowns(root).active();
-	const lines = pausedFeatures(all).map((f) => `${f}: paused, skipped`);
-	await dryRunFrontier({ root, tickets, listed: all, tracker, config, cooldowns, classifyTicket: createJevClassifier({ config, agentDir }), log: (line) => lines.push(line), worktrees });
+	const lines = chosen ? [] : pausedFeatures(listed.filter((t) => !feature || t.feature === feature)).map((f) => `${f}: paused, skipped`);
+	await dryRunFrontier({
+		root,
+		tickets,
+		listed,
+		tracker,
+		config,
+		cooldowns,
+		classifyTicket: createJevClassifier({ config, agentDir }),
+		log: (line) => lines.push(line),
+		worktrees,
+		// Only an empty plan reads these: who holds a ticket, and which tracker's words to use.
+		claims: tickets.length ? [] : await tracker.activeClaims(),
+		kind: tickets.length ? undefined : await detectTracker(root, config),
+		feature,
+		detail: Boolean(chosen),
+	});
 	return lines;
 }
 

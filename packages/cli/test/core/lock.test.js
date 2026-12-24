@@ -140,3 +140,23 @@ test("a takeover guard left by a dead pid does not block the lock", async () => 
 	assert.equal(await withLock(root, async () => "ran"), "ran");
 	assert.ok(Date.now() - startedAt < 5_000);
 });
+
+test("a stale lock that cannot be removed is an error that names it, not a wait without end", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sw-lock-"));
+	// A directory where the lock file belongs: it can be neither read as a lock nor unlinked.
+	await mkdir(lockPath(root), { recursive: true });
+
+	const startedAt = Date.now();
+	const outcome = await Promise.race([
+		withLock(root, async () => "ran", { timeoutMs: 100, stepMs: 10 }).then(
+			(value) => ({ value }),
+			(error) => ({ error }),
+		),
+		new Promise((resolve) => setTimeout(() => resolve({ spinning: true }), 5_000)),
+	]);
+
+	assert.equal(outcome.spinning, undefined, "the lock was still being waited for after 5 s");
+	assert.equal(outcome.value, undefined, "the section must not run without the lock");
+	assert.match(outcome.error.message, /^cannot take the lock .*shiftwork\.lock: it is stale and cannot be removed \(E[A-Z]+\); remove it by hand$/);
+	assert.ok(Date.now() - startedAt < 5_000);
+});

@@ -8144,3 +8144,56 @@ test("context gate: off, absent or without a render function, the route and the 
 		assert.match(await ticketText(root, "f", "01-a.md"), /\n- Skills: billing \(preloaded\), core \(preloaded\)\n- Ended:/);
 	}
 });
+
+// Ticket chains a run could never end by itself: research that asks for research, and a follow-up whose review files a follow-up.
+
+test("needs-research from a research ticket is needs-info: research files no research of its own", async () => {
+	const root = await makeRepo({ "f/01-a.md": ticket("01", "A", { extra: "**Verify:** `npm test`" }) });
+	const backend = fakeBackend([{ text: researchMarker("how the X API paginates") }, { text: researchMarker("which version of the X API is deployed") }]);
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: passingVerify, config });
+
+	assert.deepEqual(workedIds(backend), ["f/01", "f/02"], "the run ends: nothing is left on the frontier");
+	assert.deepEqual(summary.resolved, []);
+	assert.deepEqual(summary.needsInfo.map((t) => [t.number, t.reason]), [["02", "which version of the X API is deployed"]]);
+	const files = (await readdir(join(root, ".scratch", "f", "issues"))).filter((f) => f.endsWith(".md"));
+	assert.equal(files.length, 2, `a third ticket was filed: ${files}`);
+	const research = await ticketText(root, "f", files.find((f) => f.startsWith("02-")));
+	assert.match(research, /\*\*Status:\*\* needs-info/);
+	assert.doesNotMatch(research, /- Outcome: needs-research/);
+	assert.match(await ticketText(root, "f", "01-a.md"), /^\*\*Blocked by:\*\* 02$/m, "the ticket still waits on its research");
+});
+
+test("the review of a follow-up files no follow-up of its own: the chain is one ticket long", async () => {
+	const root = await makeRepo({ "f/01-a.md": ticket("01", "A", { extra: "**Type:** code\n**Verify:** `done.txt`" }) });
+	const backend = fakeBackend([
+		{ files: { "done.txt": "ok" } },
+		{ text: reviewMarker("follow-up", "add integration tests") },
+		{ text: "Added them." },
+		{ text: reviewMarker("follow-up", "document the tests too") },
+	]);
+
+	const summary = await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig() });
+
+	assert.equal(backend.shifts.length, 4, "two tickets, each worked and reviewed once");
+	assert.deepEqual(summary.resolved.map((t) => t.number), ["01", "02"]);
+	assert.deepEqual(summary.needsInfo, []);
+	const files = (await readdir(join(root, ".scratch", "f", "issues"))).filter((f) => f.endsWith(".md"));
+	assert.equal(files.length, 2, `a third ticket was filed: ${files}`);
+	assert.match(await ticketText(root, "f", "01-a.md"), /- Follow-up: f\/02 — Follow-up to f\/01: add integration tests/);
+	const followUp = await ticketText(root, "f", files.find((f) => f.startsWith("02-")));
+	assert.match(followUp, /\*\*Status:\*\* resolved/);
+	assert.match(followUp, /- Verdict: follow-up — document the tests too/);
+	assert.match(followUp, /- Follow-up: not filed — the reviewed ticket is a follow-up itself, and a follow-up files none of its own; file it manually: Follow-up to f\/02: document the tests too/);
+	assert.equal(summary.resolved[1].review.followUp.chained, true);
+});
+
+test("a ticket that only quotes a review's filing line in its comments is no follow-up: its review still files one", async () => {
+	const quoted = '**Type:** code\n**Verify:** `done.txt`\n\n## Comments\n\n### Notes\n**What to build:** x. Filed by the review of f/00 — see its "### Review" block in .scratch/f/issues/00-z.md.\n';
+	const root = await makeRepo({ "f/01-a.md": ticket("01", "A", { extra: quoted }) });
+	const backend = fakeBackend([{ files: { "done.txt": "ok" } }, { text: reviewMarker("follow-up", "add integration tests") }]);
+
+	await runFrontier({ root, tracker: openTracker(root), backend, verify: fileVerify(), config: reviewConfig(), options: { once: true } });
+
+	assert.match(await ticketText(root, "f", "01-a.md"), /- Follow-up: f\/02 — Follow-up to f\/01: add integration tests/);
+});

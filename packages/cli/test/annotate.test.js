@@ -563,3 +563,94 @@ test("the TUI's own annotate effect starts the page's server and closes it on qu
 		await server?.close();
 	}
 });
+
+// --- Done, and what the page relies on ---
+
+const postDone = (server) => fetch(`${server.url}/api/done`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+const putDoc = (server, path, annotations) =>
+	fetch(`${server.url}/api/doc?path=${encodeURIComponent(path)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ annotations }) });
+
+test("Done answers with how much was written and its text, so the page can say it after the server has stopped", async () => {
+	const root = await repo();
+	let done = 0;
+	const server = await startAnnotateServer({ root, onDone: () => done++ });
+	try {
+		await putDoc(server, "docs/guide.md", [
+			{ type: "question", lines: [3, 3], quote: "Run shiftwork run.", note: "With npx?" },
+			{ type: "delete", lines: [5, 5], quote: "The verify gate decides.", note: "" },
+		]);
+		await putDoc(server, "README.md", [{ type: "comment", lines: [1, 1], quote: "Readme", note: "Rename" }]);
+		const response = await postDone(server);
+		assert.equal(response.status, 200);
+		const answer = await response.json();
+		assert.deepEqual({ ok: answer.ok, annotations: answer.annotations, documents: answer.documents }, { ok: true, annotations: 3, documents: 2 });
+		assert.match(answer.text, /^3 annotations in 2 documents\./);
+		assert.match(answer.text, /\n## docs\/guide\.md\n\n- \*\*question\*\* · L3 · "Run shiftwork run\."\n {2}> With npx\?/);
+		assert.equal(done, 1);
+	} finally {
+		await server.close();
+	}
+});
+
+test("Done counts the documents the command is about to print, when it names them", async () => {
+	const root = await repo();
+	const server = await startAnnotateServer({
+		root,
+		onDone: () => {},
+		// The command prints the files of this session; an annotation left in another file earlier is not this session's.
+		printed: async () => [
+			{ path: "docs/guide.md", annotations: [{ type: "verify", lines: [3, 3], quote: "Run shiftwork run.", note: "" }] },
+			{ path: "README.md", annotations: [] },
+		],
+	});
+	try {
+		await putDoc(server, ".scratch/demo/spec.md", [{ type: "comment", lines: [5, 5], quote: "The verify gate decides", note: "Earlier" }]);
+		const answer = await (await postDone(server)).json();
+		assert.deepEqual({ annotations: answer.annotations, documents: answer.documents }, { annotations: 1, documents: 1 });
+		assert.doesNotMatch(answer.text, /spec\.md/);
+	} finally {
+		await server.close();
+	}
+
+	const empty = await startAnnotateServer({ root, onDone: () => {}, printed: async () => [] });
+	try {
+		assert.deepEqual(await (await postDone(empty)).json(), { ok: true, annotations: 0, documents: 0, text: "" });
+	} finally {
+		await empty.close();
+	}
+});
+
+test("the page's Done answer is the text the command prints", async () => {
+	const root = await repo();
+	const out = [];
+	let answer;
+	const code = await annotate([".scratch/demo/spec.md", "--no-open", "--dir", root], {
+		out: (text) => out.push(text),
+		err: () => {},
+		open: () => {},
+		onReady: async (server) => {
+			await putDoc(server, "docs/guide.md", [{ type: "question", lines: [3, 3], quote: "Run shiftwork run.", note: "With npx?" }]);
+			answer = await (await postDone(server)).json();
+		},
+	});
+	assert.equal(code, 0);
+	assert.deepEqual({ annotations: answer.annotations, documents: answer.documents }, { annotations: 1, documents: 1 });
+	assert.deepEqual(out, [answer.text]);
+});
+
+test("the page's script and markup agree: every element the script looks up by id is in the page", async () => {
+	const dir = fileURLToPath(new URL("../src/annotate-page/", import.meta.url));
+	const html = await readFile(join(dir, "index.html"), "utf8");
+	const script = await readFile(join(dir, "page.js"), "utf8");
+	const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
+	const used = new Set([...script.matchAll(/\$\("([^"]+)"\)/g)].map((match) => match[1]));
+	assert.ok(used.size > 20, "the lookups were found");
+	assert.deepEqual([...used].filter((id) => !ids.has(id)), []);
+	// The ids the script builds from a name: the two side panels and the three answers about a draft.
+	for (const id of ["show-left", "show-right", "leave-save", "leave-discard", "leave-stay", "left", "right"]) assert.ok(ids.has(id), id);
+	// The panel tabs are found by data-pane: the close button in the same row is not a tab.
+	assert.equal([...html.matchAll(/class="close-side"[^>]*>/g)].filter(([tag]) => tag.includes("data-pane")).length, 0);
+	assert.match(script, /querySelectorAll\("\.tabs \[data-pane\]"\)/);
+	// The strict CSP serves no inline style: the page's markup carries none.
+	assert.doesNotMatch(html, /\sstyle="/);
+});

@@ -198,7 +198,7 @@ export {
 	REVIEWER_PROMPT,
 	WORKER_PROMPT,
 } from "./prompt.js";
-export { decideNext, reviewWhen, runFrontier, shouldDual, shouldReview, ticketSection } from "./runner.js";
+export { chosenTicket, decideNext, reviewWhen, runFrontier, shouldDual, shouldReview, ticketSection } from "./runner.js";
 export {
 	GITHUB_LABEL_DEFAULTS,
 	GITHUB_LABELS_IN_REQUIRED,

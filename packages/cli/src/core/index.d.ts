@@ -1121,6 +1121,13 @@ export declare function decideNext(options: {
  */
 export declare function ticketSection(text: string | null | undefined, ticket: { number?: string } | null | undefined): string;
 
+/**
+ * The frontier ticket a `--ticket <feature>/<NN>` value names, as `runFrontier` checks it before
+ * anything is claimed or written. Rejects with the reason when it is not on the frontier: `no such
+ * ticket`, `claimed by pid 123`, `status resolved`, `blocked by 02`, or its feature is paused.
+ */
+export declare function chosenTicket(tracker: Tracker, spec: string): Promise<Ticket & { feature: string }>;
+
 /** One run's outcome: the tickets resolved, sent to needs-info and reopened by review. */
 export interface RunSummary {
 	resolved: (Ticket & { reason?: string; review?: unknown })[];

@@ -33,7 +33,7 @@
 | `npx shiftwork migrate [--dry-run]` | move Shiftwork's files from a legacy `.pi/` to `.shiftwork/` (pi's own files stay; refused while a runner is live); until then a legacy repo keeps working from `.pi/` |
 | `npx shiftwork status` | the tickets and the ready frontier; `⏸ paused` after a paused feature's name |
 | `npx shiftwork feature pause <feature>` / `resume <feature>` | freeze a feature (`**Status:** paused` in its spec — its tickets leave the frontier; `run --ticket`/`--feature` on it are refused) / thaw it back to `ready-for-agent` |
-| `npx shiftwork run --dry-run` | which model, tier and thinking each ticket gets, whether it gets a review (before or after it lands), with focus on what focus would pick (`focus=on · 3 pointers · skills core`, without the `git grep` pointers), and with the advisor on where it would advise (`advisor=premium after verifyFailed,stallTurns`, or `advisor=no`); writes nothing |
+| `npx shiftwork run --dry-run` | which model, tier and thinking each ticket gets, whether it gets a review (before or after it lands), with focus on what focus would pick (`focus=on · 3 pointers · skills core`, without the `git grep` pointers), and with the advisor on where it would advise (`advisor=premium after verifyFailed,stallTurns`, or `advisor=no`); `verify=manual` marks a ticket with no Verify line (its shift ends `needs-info`); with `--ticket <feature>/<NN>` or `--feature <slug>` only what that run would start, refused like the run (exit 1) when the ticket is not on the frontier; writes nothing |
 | `npx shiftwork run --once` | work one ticket |
 | `npx shiftwork run` | work the frontier until nothing is left |
 | `npx shiftwork run --dark-factory` | poll the repo's GitHub issues (`github` block), report back and work the frontier; `--once` is one poll + one pass |
@@ -41,7 +41,7 @@
 | `npx shiftwork graph <feature>` | print the feature's tickets and Blocked-by edges as a Mermaid flowchart (status per node, missing blockers and cycles dashed); read-only |
 | `npx shiftwork skills` | print the skill catalog: each group in `skillGroups` with its skills' names and `SKILL.md` descriptions, missing paths, and the tiers that grant or preload it; the groups a ticket's `**Skills:**` line may name; read-only |
 | `npx shiftwork github labels [--create]` | check the dark-factory labels exist in the GitHub repo (`✔ exists` / `✖ missing`, exit 1 when any is missing); `--create` creates the missing ones with a colour and a description, never edits or deletes one |
-| `npx shiftwork tui` | live dashboard, tabs `1`–`6` (Queue, Agents, Cooldowns, Log, Resolved, GitHub): ↑↓ · ←→ fold · enter details · n run this · p pause · `/` search · r run · s stop · d dry-run · f filter · g dark-factory · q quit; mouse clicks and wheel |
+| `npx shiftwork tui` | live dashboard, tabs `1`–`7` (Queue, Agents, Cooldowns, Log, Resolved, GitHub, Files): ↑↓ · ←→ fold · enter details · n run the ticket under the cursor · p pause · `/` search · r run the queue (shows what would start, `r` again starts it) · s stop the live runner · x remove a STOP file · d dry-run plan · f filter · g dark-factory · q quit; mouse clicks and wheel. `(no Verify)` on a row: an open ticket only a human can check |
 
 In pi: `/shift` (frontier), `/shift run`, `/shift stop`.
 

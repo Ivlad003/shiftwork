@@ -7,7 +7,8 @@ import { formatBudget } from "./dry-run.js";
 import { readIssueState } from "./github-import.js";
 import { parsePostKey } from "./github-post.js";
 import { listMarkdown } from "./annotate-docs.js";
-import { fileRows, githubRows, keptTicketSearch, queueRows, TABS, ticketStatusColumn } from "./tui-controls.js";
+import { firstTicketLines, formatQueueSummary, NO_VERIFY_MARK, queueSummary } from "./queue-summary.js";
+import { fileRows, githubRows, keptTicketSearch, planOpen, queueRows, runTarget, TABS, ticketStatusColumn } from "./tui-controls.js";
 
 // queueRows' `resolved` option: "skip" is the Queue tab's view, "only" the Resolved tab's, null the plain frame's.
 
@@ -18,9 +19,11 @@ const LOG_TAIL = 8;
 export const LOG_TAIL_BYTES = 64 * 1024;
 
 const TAB_LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cooldowns", log: "Log", resolved: "Resolved", github: "GitHub", files: "Files" };
+/** The same tabs for a header that has no room for the full words: the numbers are the keys, so they stay. */
+const SHORT_TAB_LABELS = { queue: "Queue", agents: "Agents", cooldowns: "Cool", log: "Log", resolved: "Done", github: "GH", files: "Files" };
 
-/** The keys every tab shares, the footer's second line. */
-export const GLOBAL_KEYS = "r run · s stop · d dry-run · f filter · g dark-factory · q quits";
+/** The footer's first line while the dry-run's plan covers the tab (`d`). */
+const PLAN_KEYS = "↑↓ scroll · f next filter (plans again) · esc back to the list";
 
 /**
  * The footer's first line while a search is open (GitHub #3): the prompt's keys while it is
@@ -59,12 +62,16 @@ const STATUS_COLORS = { resolved: GREEN, claimed: CYAN, "needs-info": YELLOW };
  */
 const STATUS_COLUMN_RE =
 	/(▶ working (?:pid \d+|\S+)|● next #\d+|⧗ waits(?: \d+(?:, \d+)*)?|\? needs you|✋ for human|○ triage|✔ done|✖ wontfix|⏸ paused)/g;
+/** A ready ticket's `(no Verify)` mark in a queue row (`renderQueueRows`), yellow in colour. */
+const NO_VERIFY_RE = new RegExp(` \\(${NO_VERIFY_MARK}\\)`, "g");
+/** How the STOP file's own header line starts (`stopLine`): the paint layer finds it by this. */
+const STOP_LINE_START = "! STOP";
 const TONE_ON = { "▶": CYAN, "●": BOLD, "⧗": DIM, "?": YELLOW, "✔": GREEN };
 const TONE_OFF = { "▶": FG_OFF, "●": BOLD_OFF, "⧗": DIM_OFF, "?": FG_OFF, "✔": FG_OFF };
 
 /** The keys of each tab, the footer's first line. */
 const TAB_KEYS = {
-	queue: "↑↓ move · ←→ fold · enter open · n run this · p pause · a annotate · esc back",
+	queue: "↑↓ move · ←→ fold · enter open · n run ticket · p pause · a annotate · esc back",
 	agents: "↑↓ move · enter log",
 	cooldowns: "↑↓ move",
 	log: "↑↓ move",
@@ -86,7 +93,8 @@ const NEEDS_INFO = "needs-info";
  * body as `ticketDetails` (the What-to-build line and the latest shift report) —
  * and the GitHub tab's rows (`github`, from `.shiftwork/shiftwork-github.json` and the
  * tickets), and, while the Files tab is open (`view.tab`), the repo's markdown files (`files`,
- * else null: the walk is not worth a second's frame nobody looks at). A missing run state, log
+ * else null: the walk is not worth a second's frame nobody looks at), and whether a STOP file
+ * is in the repo root (`stopFile`: no run can start while it is). A missing run state, log
  * or issue state yields null/empty, never a throw; nor does a config that does not load (its
  * `tracker` choice is still read). Pass a ready `config` to skip loading it; `agentDir`
  * keeps tests away from the user's real pi agent dir.
@@ -106,7 +114,9 @@ export async function collectDashboardState(root, { now = new Date(), logTail = 
 	const ticketDetails = view.details ? await readTicketDetails(tickets, view.details, kind) : null;
 	const github = await readGithubIssues(root, tickets);
 	const files = view.tab === "files" ? await listMarkdown(root).catch(() => []) : null;
-	return { now, tracker: kind, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github, files };
+	// A STOP file ends a run at its first check: the frame says so before anybody presses `r`.
+	const stopFile = existsSync(join(root, "STOP"));
+	return { now, tracker: kind, tickets, frontier, claims, run, cooldowns, log, ticketDetails, github, files, stopFile };
 }
 
 /**
@@ -437,9 +447,9 @@ export function dashboardLayout(state, { width, height, color = false } = {}) {
 		const lines = fitLines(renderPlain(state), width);
 		return { lines: color ? paint(lines, { cursor: -1, redRows: [] }, width) : lines, rows: [], tabs: [] };
 	}
-	const frame = renderSized(state, height);
-	const lines = fitLines(frame.lines, width);
 	const max = width ?? Infinity;
+	const frame = renderSized(state, height, max);
+	const lines = fitLines(frame.lines, width);
 	const tabs = max === Infinity ? frame.tabs : frame.tabs.filter((t) => t.x0 < max).map((t) => ({ ...t, x1: Math.min(t.x1, max) }));
 	return {
 		lines: color ? paint(lines, frame, max) : lines,
@@ -454,10 +464,12 @@ function fitLines(lines, width) {
 	return max === Infinity ? lines : lines.map((line) => fit(line, max));
 }
 
-/** Sprinkle SGR codes over an already-clipped frame: inline tokens, the details' search highlights, red cooldown rows, then reverse video over the cursor row, padded across the width. */
-function paint(lines, { cursor, redRows, highlight }, width) {
+/** Sprinkle SGR codes over an already-clipped frame: inline tokens, the notice's lines, the details' search highlights, red cooldown rows, then reverse video over the cursor row, padded across the width. */
+function paint(lines, { cursor, redRows, highlight, noticeRows = [] }, width) {
 	return lines.map((line, i) => {
 		let out = paintTokens(line, i === 0);
+		// A notice wrapped onto a second line: that one has no `»` of its own to be found by.
+		if (noticeRows.includes(i) && !line.startsWith("»")) out = `${YELLOW}${out}${FG_OFF}`;
 		if (highlight && i >= highlight.from && i < highlight.to) out = unbracket(out, highlight.query);
 		if (redRows.includes(i)) out = `${RED}${out}${FG_OFF}`;
 		if (i === cursor && Number.isFinite(width)) {
@@ -480,7 +492,8 @@ function visibleColumns(line) {
 
 /** The colourable tokens of one line: the notice, the status column, status words, worker markers, the active tab label. */
 function paintTokens(line, isHeader) {
-	let out = line.startsWith("»") ? `${YELLOW}${line}${FG_OFF}` : line;
+	let out = line.startsWith("»") || line.startsWith(STOP_LINE_START) ? `${YELLOW}${line}${FG_OFF}` : line;
+	out = out.replace(NO_VERIFY_RE, (m) => ` ${YELLOW}${m.slice(1)}${FG_OFF}`);
 	out = out.replace(STATUS_COLUMN_RE, (m) => {
 		const tone = TONE_ON[m[0]];
 		return tone ? `${tone}${m}${TONE_OFF[m[0]]}` : m;
@@ -493,16 +506,22 @@ function paintTokens(line, isHeader) {
 
 // --- The sized frame: one tab, scrolled to the cursor ---
 
-function renderSized(state, height) {
+function renderSized(state, height, width = Infinity) {
 	const now = state.now ?? new Date();
 	const tab = TABS.includes(state.tab) ? state.tab : "queue";
-	const header = [headerLine(state, now, tab)];
+	const head = headerLine(state, now, tab, width);
+	const header = [head.line];
 	if (state.search) header.push(searchLine(state));
-	if (state.notice) header.push(`» ${state.notice}`);
-	const footer = [footerKeys(state, tab), GLOBAL_KEYS];
+	const stop = stopLine(state);
+	if (stop) header.push(stop);
+	const noticeFrom = header.length;
+	if (state.notice) header.push(...noticeLines(state.notice, width));
+	const noticeRows = header.slice(noticeFrom).map((_, i) => noticeFrom + i);
+	const footer = [footerKeys(state, tab, width), globalKeys(state, width)];
 	const room = height - header.length - footer.length;
 	const blank = room >= 2 ? 1 : 0;
-	const body = tabBody(state, tab, Math.max(0, room - blank), now);
+	const bodyHeight = Math.max(0, room - blank);
+	const body = planOpen(state) ? planBody(state, bodyHeight, width) : tabBody(state, tab, bodyHeight, now);
 	const lines = [...header, ...(blank ? [""] : []), ...body.lines, ...footer];
 	const cut = lines.length <= height ? lines : lines.slice(0, Math.max(0, height));
 	const offset = header.length + blank;
@@ -515,21 +534,114 @@ function renderSized(state, height) {
 		cursor: body.cursor >= 0 && visible(body.cursor) ? offset + body.cursor : -1,
 		redRows: body.redRows.filter(visible).map((i) => offset + i),
 		rows: body.rows.filter((row) => visible(row.i)).map((row) => ({ y: offset + row.i, index: row.index })),
-		tabs: tabSpans(now, tab),
+		tabs: head.spans,
 		highlight,
+		noticeRows,
 	};
 }
 
 /**
- * The footer's first line: the search prompt's keys while its query is being edited
- * (`search.editing`); a kept search then brings the tab's keys back, so `q` quits again
- * (tui-polish/08) — except a kept details search, whose real keys stay instead of the tab's:
- * `enter` jumps to the next match and `esc` clears the search (tui-polish/09).
+ * The STOP file's own line under the header, there for as long as the file is: a run started now
+ * would end at its first check, so the reason and the way out are on screen before `r` is pressed,
+ * not in a notice the next key replaces. While a runner is live the file is doing its work.
  */
-function footerKeys(state, tab) {
+function stopLine(state) {
+	if (!state.stopFile) return null;
+	if (state.run?.live) return `${STOP_LINE_START} file written: runner pid ${state.run.pid} hands off and stops`;
+	return `${STOP_LINE_START} file in the repo root: no run can start · x removes it`;
+}
+
+/** The notice as header lines: `» text`, wrapped onto a second line when the width cuts it (the rest of a longer one is clipped). */
+function noticeLines(notice, width) {
+	const text = `» ${notice}`;
+	if (!Number.isFinite(width) || text.length <= width) return [text];
+	const [first, ...rest] = wrapLine(text, width, "  ");
+	return rest.length ? [first, `  ${rest.map((line) => line.trim()).join(" ")}`] : [first];
+}
+
+/**
+ * One line as the lines that fit `width`, broken between words. A line that starts at the margin
+ * and has fields two spaces apart (a dry-run route line) breaks between fields; the rest break
+ * between words. `indent` starts every continuation line (by default the line's own indent).
+ * A word longer than the width stays whole: the frame's clip cuts it.
+ */
+function wrapLine(line, width, indent = null) {
+	if (!Number.isFinite(width) || line.length <= width) return [line];
+	const own = line.match(/^ */)[0];
+	const fields = indent == null && !own && / {2}\S/.test(line);
+	const gap = fields ? "  " : " ";
+	const next = indent ?? (fields ? "    " : own);
+	const out = [];
+	let current = "";
+	for (const word of line.slice(own.length).split(fields ? / {2,}/ : / +/)) {
+		if (!current) current = `${own}${word}`;
+		else if (`${current}${gap}${word}`.length <= width) current = `${current}${gap}${word}`;
+		else {
+			out.push(current);
+			current = `${next}${word}`;
+		}
+	}
+	out.push(current);
+	return out;
+}
+
+/**
+ * The footer's first line: the search prompt's keys while its query is being edited
+ * (`search.editing`); the plan's keys while the dry-run's plan covers the tab; a kept search then
+ * brings the tab's keys back, so `q` quits again (tui-polish/08) — except a kept details search,
+ * whose real keys stay instead of the tab's: `enter` jumps to the next match and `esc` clears the
+ * search (tui-polish/09). On the Queue `n` names the ticket it would start (`n run pay/01`) when
+ * the cursor is on one it can start and the name fits the width.
+ */
+function footerKeys(state, tab, width = Infinity) {
 	if (state.search?.editing) return SEARCH_KEYS[state.search.scope] ?? SEARCH_KEYS.list;
+	if (planOpen(state)) return PLAN_KEYS;
 	if (keptTicketSearch(state)) return SEARCH_KEYS.kept;
-	return TAB_KEYS[tab];
+	if (tab !== "queue") return TAB_KEYS[tab];
+	const target = runTarget(state, state);
+	const named = target ? TAB_KEYS.queue.replace("n run ticket", `n run ${target}`) : null;
+	return named && named.length <= width ? named : TAB_KEYS.queue;
+}
+
+/**
+ * The keys every tab shares, the footer's second line, as they work now: `r` says what it would
+ * run and how many tickets are ready (the whole queue, or the filtered feature), and gives way to
+ * `s` while a runner is live and to `x` while a STOP file blocks a start; while `r` waits for its
+ * second press the line is that question's two answers.
+ */
+function globalKeys(state, width = Infinity) {
+	if (state.confirm?.type === "run-queue") return "r start the run · esc cancel";
+	const filter = state.featureFilter ?? null;
+	const live = Boolean(state.run?.live);
+	const rest = ["d dry-run", "f filter", ...(live || state.stopFile ? [] : ["g dark-factory"]), "q quits"];
+	const line = (first) => [...(first ? [first] : []), ...rest].join(" · ");
+	// The STOP line above already says a live runner is stopping: no key is left to press for it.
+	if (live) return line(state.stopFile ? null : `s stop the runner (pid ${state.run.pid})`);
+	if (state.stopFile) return line("x remove STOP");
+	const ready = (state.frontier ?? []).filter((t) => !filter || t.feature === filter).length;
+	const full = line(`r run ${filter ? `feature ${filter}` : "the queue"} (${ready} ready)`);
+	return full.length <= width || !filter ? full : line(`r run ${filter} (${ready} ready)`);
+}
+
+/**
+ * The dry-run's plan as the tab's body (`d`): a head line saying what was planned, then the
+ * plan's lines from `dryRun.at` (`↑↓` scroll), wrapped to the width so a route's model, budget
+ * and verify fields are read, not clipped; a last line counts what is below.
+ */
+function planBody(state, height, width) {
+	if (height <= 0) return { lines: [], cursor: -1, redRows: [], rows: [] };
+	const dryRun = state.dryRun ?? {};
+	const filter = state.featureFilter ?? null;
+	const what = `Dry-run plan · ${filter ? `feature ${filter}` : "the whole queue"} · nothing is started`;
+	const body = (lines) => ({ lines: lines.slice(0, height), cursor: -1, redRows: [], rows: [] });
+	if (dryRun.pending) return body([what, "  planning…"]);
+	const all = dryRun.lines ?? [];
+	const at = Math.max(0, Math.min(dryRun.at ?? 0, all.length - 1));
+	const wrapped = all.slice(at).flatMap((line) => wrapLine(line, width));
+	const room = height - 1;
+	const below = wrapped.length - room;
+	const shown = below > 0 && room > 0 ? [...wrapped.slice(0, room - 1), `  ↓ ${below + 1} more ${below + 1 === 1 ? "line" : "lines"}`] : wrapped;
+	return body([at > 0 ? `${what} · ↑ ${at} above` : what, ...shown]);
 }
 
 /**
@@ -554,16 +666,20 @@ function tabBody(state, tab, height, now) {
 		case "queue": {
 			if (state.details) return detailsBody(state, height);
 			const rows = renderQueueRows(state, -1);
-			if (!rows.length) return plain([noTickets(state)]);
+			if (!rows.length) return plain(emptyQueue(state));
 			const at = clampCursor(cursor.queue, rows.length);
-			const window = scrolled(renderQueueRows(state, at), at, height);
-			return { lines: window.lines, cursor: window.cursor, redRows: [], rows: hitRows(window) };
+			// One line of room is the cursor row's: the summary needs a second.
+			if (height < 2) {
+				const window = scrolled(renderQueueRows(state, at), at, height);
+				return { lines: window.lines, cursor: window.cursor, redRows: [], rows: hitRows(window) };
+			}
+			return underHead([queueHead(state)], scrolled(renderQueueRows(state, at), at, height - 1));
 		}
 		case "resolved": {
 			// The Queue's fully resolved features (GitHub #2), same rows, same cursor and fold.
 			if (state.details) return detailsBody(state, height);
 			const rows = renderQueueRows(state, -1, { resolved: "only" });
-			if (!rows.length) return plain(["Resolved: none"]);
+			if (!rows.length) return plain(["Resolved: none yet (a feature moves here once all its tickets are resolved)"]);
 			const at = clampCursor(cursor.resolved, rows.length);
 			const window = scrolled(renderQueueRows(state, at, { resolved: "only" }), at, height);
 			return { lines: window.lines, cursor: window.cursor, redRows: [], rows: hitRows(window) };
@@ -686,8 +802,10 @@ function scrolled(rows, at, max) {
 function renderPlain(state) {
 	const now = state.now ?? new Date();
 	const tab = TABS.includes(state.tab) ? state.tab : "queue";
-	const lines = [headerLine(state, now, tab)];
+	const lines = [headerLine(state, now, tab).line];
 	if (state.search) lines.push(searchLine(state));
+	const stop = stopLine(state);
+	if (stop) lines.push(stop);
 	if (state.notice) lines.push(`» ${state.notice}`);
 	lines.push("");
 	if (state.details) lines.push(...renderDetails(state), "");
@@ -695,16 +813,39 @@ function renderPlain(state) {
 	lines.push(...renderCooldowns(state.cooldowns ?? [], now), "", ...renderLog(state.log));
 	lines.push("", ...renderGithubSection(state, now));
 	if (state.dryRun) lines.push("", ...renderDryRun(state.dryRun, state.featureFilter ?? null));
-	lines.push("", GLOBAL_KEYS);
+	lines.push("", globalKeys(state));
 	return lines;
 }
 
-/** The header line: version, time, the six tabs (the open one bracketed), `dark-factory` while such a runner is live, the feature filter. The search prompt, when one is open, gets its own line (GitHub #3, tui-polish/08). */
-function headerLine(state, now, tab) {
-	let line = `shiftwork tui ${VERSION} · ${stamp(now)} · ${headerTabs(tab).text}`;
-	if (state.run?.live && state.run?.mode === "dark-factory") line = `${line} · dark-factory`;
-	if (state.featureFilter) line = `${line} · filter: ${state.featureFilter}`;
-	return line;
+/**
+ * The header line and where its tab labels sit (`{ line, spans }`): version, time, the seven tabs
+ * (the open one bracketed), `dark-factory` while such a runner is live, the feature filter. A
+ * terminal too narrow for all of it gets the richest shape that fits, in this order: the date
+ * goes, then the name and the version, then the seconds, then the tab words shorten (`3 Cool`,
+ * `5 Done`, `6 GH`), then only the open tab keeps its word — the tab numbers, which are the keys,
+ * stay to the last. The search prompt, when one is open, gets its own line (GitHub #3, tui-polish/08).
+ */
+function headerLine(state, now, tab, width = Infinity) {
+	let suffix = "";
+	if (state.run?.live && state.run?.mode === "dark-factory") suffix += " · dark-factory";
+	if (state.featureFilter) suffix += ` · filter: ${state.featureFilter}`;
+	const time = stamp(now);
+	const clock = time.slice(11);
+	const minutes = clock.slice(0, 5);
+	const full = headerTabs(tab, TAB_LABELS);
+	const shapes = [
+		[`shiftwork tui ${VERSION} · ${time} · `, full],
+		[`shiftwork ${VERSION} · ${clock} · `, full],
+		[`${clock} · `, full],
+		[`${minutes} · `, full],
+		[`${minutes} · `, headerTabs(tab, SHORT_TAB_LABELS)],
+		[`${minutes} · `, headerTabs(tab, null)],
+	];
+	const [prefix, tabs] = shapes.find(([start, labels]) => start.length + labels.text.length + suffix.length <= width) ?? shapes.at(-1);
+	return {
+		line: `${prefix}${tabs.text}${suffix}`,
+		spans: tabs.spans.map((span) => ({ tab: span.tab, x0: prefix.length + span.x0, x1: prefix.length + span.x1 })),
+	};
 }
 
 /** The search prompt on its own header line (tui-polish/08): the tab labels' line is long already, so the query and scope must not be clipped off it. */
@@ -719,9 +860,9 @@ function searchScopeLabel(search) {
 	return search.scope;
 }
 
-/** The header's tab labels joined for display: `1 Queue  2 Agents  …`, the open one bracketed. */
-function headerTabs(tab) {
-	const labels = TABS.map((t, i) => `${t === tab ? "[" : ""}${i + 1} ${TAB_LABELS[t]}${t === tab ? "]" : ""}`);
+/** The header's tab labels joined for display: `1 Queue  2 Agents  …`, the open one bracketed; with no `words` only the open tab keeps its word (`[1 Queue]  2  3  …`). */
+function headerTabs(tab, words) {
+	const labels = TABS.map((t, i) => (t === tab ? `[${i + 1} ${(words ?? TAB_LABELS)[t]}]` : words ? `${i + 1} ${words[t]}` : `${i + 1}`));
 	const parts = [];
 	const spans = [];
 	let x = 0;
@@ -737,12 +878,6 @@ function headerTabs(tab) {
 	return { text: parts.join(""), spans };
 }
 
-/** Where each tab label sits on the header line (line 0): its span shifted past the version/time prefix. */
-function tabSpans(now, tab) {
-	const prefix = `shiftwork tui ${VERSION} · ${stamp(now)} · `.length;
-	return headerTabs(tab).spans.map((span) => ({ tab: span.tab, x0: prefix + span.x0, x1: prefix + span.x1 }));
-}
-
 // --- The Queue tab: feature folders and their tickets, the cursor row marked ---
 
 /** The empty queue's line: where the tracker in use (`state.tracker`) looks for tickets. */
@@ -750,10 +885,47 @@ function noTickets(state) {
 	return `Tickets: none (${state.tracker === "openspec" ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md"})`;
 }
 
+/**
+ * The Queue tab's head line: the queue in numbers (`queueSummary`), the filtered feature's when a
+ * filter is on — the header's own `filter:` is the first thing a narrow terminal cuts.
+ */
+function queueHead(state) {
+	const filter = state.featureFilter ?? null;
+	return `Queue${filter ? ` · feature ${filter}` : ""}: ${formatQueueSummary(queueSummary(state, { feature: filter }))}`;
+}
+
+/**
+ * The Queue tab with no rows, each cause in its own words: no tickets at all (where they go and
+ * what the smallest one looks like), a search or a filter that leaves none, or a queue whose every
+ * feature is resolved and so sits on the Resolved tab — which is work done, not a missing queue.
+ */
+function emptyQueue(state) {
+	const filter = state.featureFilter ?? null;
+	const all = state.tickets ?? [];
+	if (!all.length) return [noTickets(state), ...firstTicketHint(state, "It shows up here within a second: d plans its route, n runs it.")];
+	const tickets = filter ? all.filter((t) => t.feature === filter) : all;
+	const where = filter ? `Queue · feature ${filter}` : "Queue";
+	if (!tickets.length) return [`${where}: no tickets · f changes the filter`];
+	const search = state.search && state.search.scope !== "ticket" && state.search.scope !== "files" ? String(state.search.query ?? "").trim() : "";
+	if (search) return [`${where}: no ticket matches "${search}" · esc clears the search`];
+	const counts = queueSummary(state, { feature: filter });
+	if (counts.done < counts.total) return [queueHead(state)];
+	return [`${where}: all done · ${counts.total} ${counts.total === 1 ? "ticket" : "tickets"} resolved · press 5 for the Resolved tab`];
+}
+
+/** Under `Tickets: none`: how to write the first ticket for the tracker in use, then `then`, what to do with it. */
+function firstTicketHint(state, then) {
+	if (state.tracker === "openspec") return ['  An unchecked "- [ ] 1.1 <task>" line in a change\'s tasks.md is a ticket.', `  ${then}`];
+	return ["  Write the first one to .scratch/<feature>/issues/01-<slug>.md:", "", ...firstTicketLines("      "), "", `  ${then}`];
+}
+
 function renderQueueSection(state, now) {
 	const filter = state.featureFilter ?? null;
 	const tickets = filter ? (state.tickets ?? []).filter((t) => t.feature === filter) : (state.tickets ?? []);
-	if (!tickets.length) return [noTickets(state)];
+	if (!tickets.length) {
+		if ((state.tickets ?? []).length) return [noTickets(state)];
+		return [noTickets(state), ...firstTicketHint(state, 'Then "shiftwork run --dry-run" shows the route it would take.')];
+	}
 	const frontier = (state.frontier ?? []).filter((t) => !filter || t.feature === filter);
 	const keyOf = (t) => `${t.feature}/${t.number}`;
 	const lines = [`Frontier: ${frontier.map(keyOf).join(" · ") || "empty"} (${frontier.length} ready of ${tickets.length})`];
@@ -774,7 +946,8 @@ function renderQueueSection(state, now) {
  * so on a narrow terminal the column stays whole and the title is what gets clipped. A feature
  * row also carries its tickets' live workers, collapsed or not (GitHub #2's operator report):
  * `● 12 glm-5.3` for one, `● 2 agents (12 glm-5.3, 03 grok-4.7)` for several, a live claim without
- * a run-state worker (another runner) as `● 12 pid 4242`.
+ * a run-state worker (another runner) as `● 12 pid 4242`. A ready ticket with no verify gate
+ * carries `(no Verify)` after its number: the runner cannot resolve it by itself.
  */
 function renderQueueRows(state, cursor, { resolved = "skip" } = {}) {
 	const rows = queueRows(state, state, { resolved });
@@ -790,7 +963,9 @@ function renderQueueRows(state, cursor, { resolved = "skip" } = {}) {
 			if (row.workers?.length) parts.push(workerMarker(row.workers));
 			return `${mark} ${parts.join(" · ")}`;
 		}
-		return `${mark}   ${row.label.padEnd(column)}  ${row.number} ${row.title ?? ""}`.trimEnd();
+		// Before the title, which is what a narrow terminal clips: the mark must survive it.
+		const manual = row.manual ? ` (${NO_VERIFY_MARK})` : "";
+		return `${mark}   ${row.label.padEnd(column)}  ${row.number}${manual} ${row.title ?? ""}`.trimEnd();
 	});
 }
 
@@ -803,7 +978,8 @@ function workerMarker(workers) {
 /**
  * The details of the selected ticket: its fields — the first line carrying the status column's
  * words (tui-polish/07) and, for a needs-info ticket, the reason from its last shift report —
- * the dry-run route when known, the latest shift report.
+ * the dry-run route when known, the latest shift report. An open ticket with no verify gate says
+ * what that costs and how to add one, where a ticket with a gate lists its commands.
  */
 function renderDetails(state) {
 	const key = state.details;
@@ -816,7 +992,13 @@ function renderDetails(state) {
 	lines.push(`Type: ${ticket.type ?? "-"}`);
 	lines.push(`Model: ${ticket.model ?? "-"}`);
 	lines.push(`Budget: ${ticket.budget ?? "-"}`);
-	lines.push(`Verify: ${ticket.verify?.length ? ticket.verify.join(" · ") : "-"}`);
+	if (ticket.verify?.length || ticket.status === RESOLVED || ticket.status === "wontfix") {
+		lines.push(`Verify: ${ticket.verify?.length ? ticket.verify.join(" · ") : "-"}`);
+	} else {
+		// Said before the shift is paid for: without a gate the runner can only hand the result to a person.
+		lines.push("Verify: none · a human must check the result: the shift ends needs-info");
+		lines.push("  add a **Verify:** `<command>` line to the ticket to let the runner resolve it");
+	}
 	lines.push(`Blocked by: ${ticket.blockedBy?.length ? ticket.blockedBy.join(", ") : "none"}`);
 	const route = (state.dryRun?.lines ?? []).find((line) => line.startsWith(`${key}  `));
 	if (route) lines.push(`Route: ${route}`);

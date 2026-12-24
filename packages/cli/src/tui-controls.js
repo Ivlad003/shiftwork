@@ -1,15 +1,19 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openRunState, READY, RESOLVED } from "./core/index.js";
+import { CLAIMED, openRunState, READY, RESOLVED } from "./core/index.js";
 import { collectDryRunLines } from "./dry-run.js";
 import { featurePauseCommand } from "./feature-pause.js";
+import { needsManualCheck, queueSummary, ticketStatusColumn } from "./queue-summary.js";
 import { termMatch, tokenize } from "./search-index.js";
 
-/** The keys the TUI handles: r run · s stop (with handoff) · d dry-run · f feature filter · g dark-factory · p pause · a annotate · / search · q quit. */
-export const TUI_KEYS = ["r", "s", "d", "f", "g", "p", "a", "/", "q", "\x03"];
+// The status column's words are queue-summary.js's; they are exported here too, where they began.
+export { ticketStatusColumn };
+
+/** The keys the TUI handles: r run (asked twice) · s stop (with handoff) · x remove a STOP file · d dry-run · f feature filter · g dark-factory · p pause · a annotate · / search · q quit. */
+export const TUI_KEYS = ["r", "s", "x", "d", "f", "g", "p", "a", "/", "q", "\x03"];
 
 /** The seven tabs, switched with `1`–`7` (and `tab`, which cycles): the phase-5 spec's four, Resolved (GitHub #2), GitHub (github-watch) and Files (the repo's markdown files, opened in `shiftwork annotate`). */
 export const TABS = ["queue", "agents", "cooldowns", "log", "resolved", "github", "files"];
@@ -32,7 +36,8 @@ const ARROWS = { A: "up", B: "down", C: "right", D: "left" };
  * ticket 01) and counts its tickets (`done`, `next` on the frontier, `needsYou`, `total`). Each ticket row
  * carries its status column (`label` + `tone`, from `ticketStatusColumn`) and its pieces: the
  * unresolved `blockers`, the frontier `order` (`#N`, its place in the order the runner will take
- * it, null off the frontier), the live `worker` and the live `claim` that holds it.
+ * it, null off the frontier), the live `worker` and the live `claim` that holds it, and `manual`:
+ * a ready ticket with no verify gate, which a shift can only hand to a human.
  * Pure, and shared with rendering.
  */
 export function queueRows(dashboard, view, { resolved = "skip" } = {}) {
@@ -98,65 +103,15 @@ export function queueRows(dashboard, view, { resolved = "skip" } = {}) {
 				claim: column.claim,
 				label: column.label,
 				tone: column.tone,
+				// Ready with no verify gate: the runner cannot resolve it by itself (queue-summary.js).
+				manual: (t.status === READY || t.status === CLAIMED) && needsManualCheck(t),
 			});
 		}
 	}
 	return rows;
 }
 
-/** The statuses whose words the status column replaces (tui-polish/07); `ready-for-agent` and `claimed` are derived below instead. */
 const NEEDS_INFO = "needs-info";
-const STATUS_COLUMNS = {
-	[NEEDS_INFO]: { label: "? needs you", tone: "needs" },
-	"ready-for-human": { label: "✋ for human", tone: null },
-	"needs-triage": { label: "○ triage", tone: null },
-	wontfix: { label: "✖ wontfix", tone: null },
-	resolved: { label: "✔ done", tone: "done" },
-	// A claimed ticket with no visible worker or claim (a frame between the claim dying and the
-	// next frontier refresh): the words stay honest, the ref is the unknown part.
-	claimed: { label: "▶ working ?", tone: "working" },
-};
-
-/**
- * One ticket's readable status column (tui-polish/07), derived from the live workers, the
- * frontier, the blockers and the status — the same words in the Queue, the Resolved tab,
- * the details view and the plain `--once` frame: a live worker or live claim holds it
- * (`▶ working <model>`, `pid N` for another runner), else its place in the order the runner
- * will take it (`● next #N`), else `⧗ waits 01, 03` for a ready ticket with unresolved blockers
- * — only the unresolved ones listed — else the status's own words (`? needs you` for
- * `needs-info`, `✋ for human`, `○ triage`, `✔ done`, `✖ wontfix`; an unknown status reads as
- * untriaged). A ticket of a paused feature (ticket 01's `featurePaused`) reads `⏸ paused` —
- * except one a live worker or claim still holds: the shift finishes and lands, so `▶ working` wins.
- * Returns `{ label, tone, blockers, order, worker, claim }`: the words, their colour tone
- * (`working`/`next`/`waits`/`needs`/`done`, null for the rest), and the pieces they came from.
- * Pure: `(dashboard, ticket) → column`.
- */
-export function ticketStatusColumn(dashboard, ticket) {
-	const key = `${ticket.feature}/${ticket.number}`;
-	const same = (t) => t.feature === ticket.feature && t.number === ticket.number;
-	const worker = (dashboard?.run?.workers ?? []).find((w) => w.ticket && same(w.ticket)) ?? null;
-	const claim = worker ? null : (dashboard?.claims ?? []).find((c) => c.ticket && same(c.ticket)) ?? null;
-	const order = (dashboard?.frontier ?? []).findIndex(same) + 1;
-	const blockers = unresolvedBlockers(dashboard, ticket);
-	const pieces = { blockers, order: order > 0 ? order : null, worker, claim };
-	if (worker || claim) {
-		const who = worker ? worker.model ?? "?" : `pid ${claim.pid ?? "?"}`;
-		return { ...pieces, label: `▶ working ${who}`, tone: "working" };
-	}
-	// A paused feature keeps its tickets off the frontier, so no order follows from here.
-	if (ticket.featurePaused) return { ...pieces, label: "⏸ paused", tone: null };
-	if (order > 0) return { ...pieces, label: `● next #${order}`, tone: "next" };
-	if (ticket.status === READY) {
-		return { ...pieces, label: `⧗ waits ${blockers.join(", ")}`.trimEnd(), tone: "waits" };
-	}
-	return { ...pieces, ...(STATUS_COLUMNS[ticket.status] ?? STATUS_COLUMNS["needs-triage"]) };
-}
-
-/** The ticket numbers that block `ticket` and are not resolved themselves (a missing blocker counts as unresolved). */
-function unresolvedBlockers(dashboard, ticket) {
-	const statusOf = new Map((dashboard?.tickets ?? []).map((t) => [`${t.feature}/${t.number}`, t.status]));
-	return (ticket.blockedBy ?? []).filter((n) => statusOf.get(`${ticket.feature}/${n}`) !== RESOLVED);
-}
 
 /**
  * The rows the Resolved tab shows (GitHub #2): the same shape as the Queue's, but only
@@ -313,7 +268,32 @@ function normalize(state, dashboard) {
 		docSearch: state.docSearch ?? null,
 		details: state.details ?? null,
 		selectedWorker: state.selectedWorker ?? null,
+		confirm: state.confirm ?? null,
 	};
+}
+
+/**
+ * Whether the dry-run's plan is on screen (`d` opens it over the tab's body): the list under it
+ * is out of sight, so the keys that act on a row do nothing until `esc` closes the plan.
+ */
+export const planOpen = (view) => Boolean(view?.dryRun?.open);
+
+/** The plan closed, its lines kept: a ticket's details still show its route. */
+const closedPlan = (dryRun) => (dryRun ? { ...dryRun, open: false } : null);
+
+/**
+ * What `r` would start, said before it starts: the whole queue (or the filtered feature), how
+ * many tickets are ready, which goes first and how many wait behind them. The keys come first,
+ * so a narrow terminal cuts the detail, never the way out.
+ */
+export function runQueuePreview(dashboard, filter = null) {
+	const frontier = (dashboard?.frontier ?? []).filter((t) => !filter || t.feature === filter);
+	const counts = queueSummary(dashboard, { feature: filter });
+	const what = filter ? `feature ${filter}` : "the whole queue";
+	const first = frontier[0] ? `, ${frontier[0].feature}/${frontier[0].number} first` : "";
+	const behind = counts.waits ? `, ${counts.waits} ${counts.waits === 1 ? "waits" : "wait"} behind` : "";
+	const ready = frontier.length ? `${frontier.length} ready${first}${behind}` : "nothing is ready now";
+	return `press r again to run ${what} (esc cancels): ${ready}`;
 }
 
 /**
@@ -326,9 +306,16 @@ function normalize(state, dashboard) {
  * Effects are data for the executor: { type: "start-runner" | "stop-runner" | "dry-run", feature,
  * ticket, darkFactory } or { type: "toggle-pause", feature } (feature-pause, ticket 02) or
  * { type: "annotate", path, line } or { type: "search-docs", query } (the Files tab) or
- * { type: "quit" }. A second `r` while a runner is live is refused with a notice
+ * { type: "clear-stop" } or { type: "quit" }. `r` works the whole queue (or the filtered feature),
+ * so it asks first: the first `r` says what it would run (`runQueuePreview`) and sets `confirm`,
+ * `r` again starts the runner, and any other key drops the question (`esc` only cancels it).
+ * A second `r` while a runner is live is refused with a notice
  * (spec story 28); `n` is refused the same way, and when the selected row is not a ready
  * frontier ticket — or belongs to a paused feature (`feature <f> is paused (p resumes it)`).
+ * While a STOP file is in the repo root (`dashboard.stopFile`) `r`, `n` and `g` are refused with
+ * what to do about it; `x` removes the file, unless a runner is still stopping on it.
+ * `d` plans the queue and opens the plan over the tab's body (`dryRun.open`): `↑↓` scroll it,
+ * `esc` closes it, and the keys that act on a row of the hidden list do nothing meanwhile.
  * While a ticket's details are open on the Queue or the Resolved tab the list is not on screen:
  * `n` and `p` act on that ticket (its feature), and the cursor keys, the fold keys and the wheel do nothing.
  * `p` toggles pause on the feature under the Queue or Resolved cursor — the folder's or the
@@ -340,43 +327,58 @@ function normalize(state, dashboard) {
 export function reduceKey(state, key, dashboard = {}) {
 	const editing = editSearchKey(state, key, dashboard);
 	if (editing) return editing;
+	// The question `r` asked is answered by the next key: `r` again starts, anything else drops it.
+	const asked = state.confirm ?? null;
+	if (asked) {
+		// Another key is a "no": the question leaves the screen with it, and the key does its own work.
+		state = { ...state, confirm: null, notice: key === "r" ? state.notice : null };
+		if (key === "esc") return { state: { ...normalize(state, dashboard), notice: "not started" }, effects: [] };
+	}
+	// The plan covers the list: the keys that act on a row of it wait until the plan is closed.
+	if (planOpen(state) && PLAN_BLOCKED_KEYS.has(key)) return { state: { ...normalize(state, dashboard), notice: "esc closes the plan first" }, effects: [] };
 	switch (key) {
 		case "r": {
 			if (state.run?.live) {
 				return { state: { ...normalize(state, dashboard), notice: `a runner is already working (pid ${state.run.pid})` }, effects: [] };
 			}
+			if (dashboard?.stopFile) return { state: { ...normalize(state, dashboard), notice: STOP_FILE_REFUSAL }, effects: [] };
+			const feature = state.featureFilter ?? null;
+			// The whole queue is more than the ticket under the cursor: said once, then started.
+			if (asked?.type !== "run-queue" || asked.feature !== feature) {
+				return { state: { ...normalize(state, dashboard), confirm: { type: "run-queue", feature }, notice: runQueuePreview(dashboard, feature) }, effects: [] };
+			}
 			return {
 				state: { ...normalize(state, dashboard), notice: "starting the runner…" },
-				effects: [{ type: "start-runner", feature: state.featureFilter ?? null }],
+				effects: [{ type: "start-runner", feature }],
 			};
 		}
-		case "s": {
-			const notice = state.run?.live
-				? `STOP file written · runner pid ${state.run.pid} hands off and stops`
-				: "STOP file written (no live runner)";
-			return { state: { ...normalize(state, dashboard), notice }, effects: [{ type: "stop-runner" }] };
+		case "s":
+			// Whether a runner is live is read when the effect runs (`stopLiveRunner`): with none,
+			// nothing is written, as `shiftwork stop` writes nothing — a STOP left behind blocks the next run.
+			return { state: { ...normalize(state, dashboard), notice: "stopping…" }, effects: [{ type: "stop-runner" }] };
+		case "x": {
+			const norm = normalize(state, dashboard);
+			if (!dashboard?.stopFile) return { state: { ...norm, notice: "no STOP file to remove" }, effects: [] };
+			if (state.run?.live) return { state: { ...norm, notice: `runner pid ${state.run.pid} is still stopping: STOP stays until it has stopped` }, effects: [] };
+			return { state: { ...norm, notice: "removing the STOP file…" }, effects: [{ type: "clear-stop" }] };
 		}
 		case "d":
 			return {
-				state: { ...normalize(state, dashboard), notice: null, dryRun: { pending: true } },
+				state: { ...normalize(state, dashboard), notice: null, dryRun: { pending: true, open: true, at: 0 } },
 				effects: [{ type: "dry-run", feature: state.featureFilter ?? null }],
 			};
 		case "f": {
 			const order = [null, ...(state.features ?? [])];
 			const next = order[(order.indexOf(state.featureFilter ?? null) + 1) % order.length];
-			return {
-				state: { ...normalize(state, dashboard), featureFilter: next, notice: next ? `filter: ${next}` : "filter: all features" },
-				effects: [],
-			};
+			const norm = { ...normalize(state, dashboard), featureFilter: next, notice: next ? `filter: ${next}` : "filter: all features" };
+			// An open plan is the filter's: another filter plans again.
+			if (planOpen(state)) return { state: { ...norm, dryRun: { pending: true, open: true, at: 0 } }, effects: [{ type: "dry-run", feature: next }] };
+			return { state: norm, effects: [] };
 		}
 		case "g": {
 			// The dark-factory toggle: start `run --dark-factory` detached when idle, STOP when live.
-			if (state.run?.live) {
-				return {
-					state: { ...normalize(state, dashboard), notice: `STOP file written · runner pid ${state.run.pid} hands off and stops` },
-					effects: [{ type: "stop-runner" }],
-				};
-			}
+			if (state.run?.live) return { state: { ...normalize(state, dashboard), notice: "stopping…" }, effects: [{ type: "stop-runner" }] };
+			if (dashboard?.stopFile) return { state: { ...normalize(state, dashboard), notice: STOP_FILE_REFUSAL }, effects: [] };
 			return {
 					state: { ...normalize(state, dashboard), notice: "starting dark-factory…" },
 					effects: [{ type: "start-runner", feature: null, darkFactory: true }],
@@ -392,10 +394,10 @@ export function reduceKey(state, key, dashboard = {}) {
 		case "5":
 		case "6":
 		case "7":
-			return { state: { ...normalize(state, dashboard), tab: TABS[Number(key) - 1] }, effects: [] };
+			return { state: { ...normalize(state, dashboard), tab: TABS[Number(key) - 1], dryRun: closedPlan(state.dryRun) }, effects: [] };
 		case "tab": {
 			const current = TABS.includes(state.tab) ? state.tab : "queue";
-			return { state: { ...normalize(state, dashboard), tab: TABS[(TABS.indexOf(current) + 1) % TABS.length] }, effects: [] };
+			return { state: { ...normalize(state, dashboard), tab: TABS[(TABS.indexOf(current) + 1) % TABS.length], dryRun: closedPlan(state.dryRun) }, effects: [] };
 		}
 		case "up":
 		case "k":
@@ -418,14 +420,17 @@ export function reduceKey(state, key, dashboard = {}) {
 			return enterKey(state, dashboard);
 		}
 		case "esc": {
-			// esc leaves a kept search first (and what a content search found), then closes the details.
+			// esc closes the plan first (it covers the rest), then leaves a kept search (and what a
+			// content search found), then closes the details.
 			const norm = normalize(state, dashboard);
+			if (planOpen(norm)) return { state: { ...norm, dryRun: closedPlan(norm.dryRun) }, effects: [] };
 			if (norm.search || norm.docSearch) return { state: normalize({ ...norm, search: null, docSearch: null }, dashboard), effects: [] };
 			if (!norm.details) return { state: norm, effects: [] };
 			return { state: { ...norm, details: null }, effects: [] };
 		}
 		case "backspace": {
 			const norm = normalize(state, dashboard);
+			if (planOpen(norm)) return { state: { ...norm, dryRun: closedPlan(norm.dryRun) }, effects: [] };
 			if (!norm.details) return { state: norm, effects: [] };
 			return { state: { ...norm, details: null }, effects: [] };
 		}
@@ -452,8 +457,8 @@ export function reduceKey(state, key, dashboard = {}) {
 export function reduceMouse(state, action, dashboard = {}) {
 	switch (action?.type) {
 		case "click": {
-			if (TABS.includes(action.tab) && action.tab !== state.tab) {
-				return { state: { ...normalize(state, dashboard), tab: action.tab }, effects: [] };
+			if (TABS.includes(action.tab) && (action.tab !== state.tab || planOpen(state))) {
+				return { state: { ...normalize(state, dashboard), tab: action.tab, dryRun: closedPlan(state.dryRun) }, effects: [] };
 			}
 			if (Number.isInteger(action.row)) {
 				const norm = normalize(state, dashboard);
@@ -466,6 +471,7 @@ export function reduceMouse(state, action, dashboard = {}) {
 		}
 		case "wheel": {
 			const norm = normalize(state, dashboard);
+			if (planOpen(norm)) return { state: scrollPlan(norm, Number(action.delta) || 0), effects: [] };
 			if (detailsCoverList(norm)) return { state: norm, effects: [] }; // the list is not on screen
 			const rows = tabRows(norm.tab, dashboard, norm);
 			if (!rows.length) return { state: norm, effects: [] };
@@ -524,9 +530,19 @@ function actedRow(norm, dashboard) {
 	return ticket ? { kind: "ticket", feature, number, status: ticket.status, blockedBy: ticket.blockedBy ?? [] } : undefined;
 }
 
-/** Move the current tab's cursor one row, clamped at both ends of its rows. */
+/** The keys that act on a row of the tab's list, which an open plan covers. */
+const PLAN_BLOCKED_KEYS = new Set(["n", "p", "a", "enter", "left", "right", "/"]);
+
+/** The open plan scrolled by `step` of its lines, kept inside them. */
+function scrollPlan(view, step) {
+	const last = Math.max(0, (view.dryRun.lines?.length ?? 1) - 1);
+	return { ...view, dryRun: { ...view.dryRun, at: Math.max(0, Math.min((view.dryRun.at ?? 0) + step, last)) } };
+}
+
+/** Move the current tab's cursor one row, clamped at both ends of its rows; an open plan scrolls instead. */
 function moveCursor(state, dashboard, step) {
 	const norm = normalize(state, dashboard);
+	if (planOpen(norm)) return { state: scrollPlan(norm, step), effects: [] };
 	if (detailsCoverList(norm)) return { state: norm, effects: [] };
 	const rows = tabRows(norm.tab, dashboard, norm);
 	if (!rows.length) return { state: norm, effects: [] };
@@ -807,6 +823,7 @@ function startSelected(state, dashboard) {
 	if (run?.live) {
 		return { state: { ...norm, notice: `a runner is already working (pid ${run.pid})` }, effects: [] };
 	}
+	if (dashboard?.stopFile) return { state: { ...norm, notice: STOP_FILE_REFUSAL }, effects: [] };
 	const rows = folderRows(norm.tab, dashboard, norm);
 	const row = norm.tab === "queue" || norm.tab === "resolved" ? actedRow(norm, dashboard) : rows[norm.cursor.queue];
 	if (row?.kind !== "ticket") {
@@ -826,6 +843,21 @@ function startSelected(state, dashboard) {
 		state: { ...norm, notice: `starting ${spec}…` },
 		effects: [{ type: "start-runner", feature: null, ticket: spec }],
 	};
+}
+
+/**
+ * The ticket `n` would start now, as `feature/number`, for the footer to name: the Queue's cursor
+ * ticket (or the one whose details are open) when it is on the frontier, its feature is not
+ * paused, no runner is live and no STOP file or open plan is in the way. Null when `n` would be
+ * refused — `startSelected` then says why.
+ */
+export function runTarget(dashboard, view) {
+	const norm = normalize(view ?? {}, dashboard);
+	if (norm.tab !== "queue" || planOpen(norm) || dashboard?.stopFile || (view?.run ?? dashboard?.run)?.live) return null;
+	const row = actedRow(norm, dashboard);
+	if (row?.kind !== "ticket" || isFeaturePaused(dashboard, row.feature)) return null;
+	const onFrontier = (dashboard?.frontier ?? []).some((t) => t.feature === row.feature && t.number === row.number);
+	return onFrontier ? `${row.feature}/${row.number}` : null;
 }
 
 /** Whether the feature is paused in this frame (ticket 01's `featurePaused` flag on its tickets). */
@@ -946,7 +978,7 @@ function decodeCsiU(params) {
  * `onChange` fires after every change.
  * Effects are injectable so tests can drive them with a stub runner.
  */
-export function createTuiControls({ root, start, stop, plan, togglePause, annotate, searchDocs, onChange, onQuit } = {}) {
+export function createTuiControls({ root, start, stop, clearStop, plan, togglePause, annotate, searchDocs, onChange, onQuit } = {}) {
 	// The annotate page's server, started by the first `a` and closed on quit.
 	let annotateServer = null;
 	// The ranked search of the markdown files, made by the first content search or the first
@@ -970,7 +1002,8 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 		"search-docs": searchDocs ?? (async (_root, effect) => (await openDocSearch()).search(effect.query, { limit: 30 })),
 		"start-runner": start ??
 			((root_, effect) => startDetachedRunner(root_, { feature: effect.feature, ticket: effect.ticket, darkFactory: effect.darkFactory })),
-		"stop-runner": stop ?? writeStopFile,
+		"stop-runner": stop ?? stopLiveRunner,
+		"clear-stop": clearStop ?? removeStopFile,
 		"dry-run": plan ?? ((root_, effect) => collectDryRunLines(root_, { feature: effect.feature })),
 		"toggle-pause": togglePause ?? defaultTogglePause,
 	};
@@ -987,6 +1020,7 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 		notice: null,
 		dryRun: null,
 		search: null,
+		confirm: null,
 	};
 	let quit = onQuit ?? (() => {});
 
@@ -1001,18 +1035,33 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 			switch (effect.type) {
 				case "start-runner": {
 					const res = await effects["start-runner"](root, effect);
+					// Live from this moment, not from the next second's frame: an `s` pressed at once finds it.
+					if (res.started) dashboard = { ...dashboard, run: { ...(dashboard.run ?? {}), live: true, pid: res.pid } };
 					setView({
 						...view,
 						notice: res.started ? `runner started (pid ${res.pid}) · logs: ${relative(root, res.logFile)}` : res.reason,
 					});
 					break;
 				}
-				case "stop-runner":
-					await effects["stop-runner"](root, effect);
-					break; // the reducer already set the notice
+				case "stop-runner": {
+					const res = await effects["stop-runner"](root, effect);
+					const who = res?.pids?.length ? ` · runner pid ${res.pids.join(", ")} hands off and stops` : "";
+					setView({ ...view, notice: res?.written === false ? "no runner is running: nothing to stop (STOP not written)" : `STOP file written${who}` });
+					break;
+				}
+				case "clear-stop": {
+					const res = await effects["clear-stop"](root, effect);
+					if (res?.removed !== false) dashboard = { ...dashboard, stopFile: false };
+					setView({
+						...view,
+						notice: res?.removed === false ? `runner pid ${res.pid} is still stopping: STOP stays until it has stopped` : "STOP file removed: a run can start again",
+					});
+					break;
+				}
 				case "dry-run": {
 					const lines = await effects["dry-run"](root, effect);
-					setView({ ...view, dryRun: { lines } });
+					// The plan stays as the reader left it meanwhile: closed with esc, or still open.
+					setView({ ...view, dryRun: { lines, open: Boolean(view.dryRun?.open), at: 0 } });
 					break;
 				}
 				case "toggle-pause": {
@@ -1071,6 +1120,7 @@ export function createTuiControls({ root, start, stop, plan, togglePause, annota
 			notice: state.notice ?? null,
 			dryRun: state.dryRun ?? null,
 			search: state.search ?? null,
+			confirm: state.confirm ?? null,
 		});
 	};
 
@@ -1126,15 +1176,18 @@ export async function openAnnotatePage(root, path, server = null, deps = {}) {
 /** Roots this process is starting a runner in right now: a second `r` mid-start is refused. */
 const startingRunners = new Set();
 
-/** Why a runner can't start while a STOP file is there, and how to clear it. */
-export const STOP_FILE_REFUSAL = "a STOP file is in the repo root (an earlier stop, or an operator's): delete STOP to start a runner";
+/**
+ * Why a runner can't start while a STOP file is there, and how to clear it. Short enough for a
+ * notice on 80 columns: what to do is the part that must not be cut off.
+ */
+export const STOP_FILE_REFUSAL = "a STOP file blocks new runs: x removes it (or delete STOP in the repo root)";
 
 /**
  * Start `shiftwork run` detached, like `/shift run`: output goes to logs/runner-<ts>.log,
  * and the run state is claimed at once so the dashboard is live before the runner's own
  * first write. Refused while a runner is live or this process is already starting one,
  * and while a STOP file is there — it would end the new run at once, and it may be an
- * operator's, so it is never removed here: the refusal says to delete it.
+ * operator's, so it is never removed here: the refusal says how to remove it (`x`).
  * `darkFactory: true` starts `run --dark-factory` instead, and the run state entry
  * records `mode: "dark-factory"` — the header shows it while the runner is live.
  */
@@ -1207,4 +1260,33 @@ async function defaultTogglePause(root, effect, dashboard) {
 /** Write the STOP file: the runner hands off (ticket 02), releases the ticket and exits. */
 export async function writeStopFile(root) {
 	await writeFile(join(root, "STOP"), `Stopped from shiftwork tui at ${new Date().toISOString()}\n`);
+}
+
+/**
+ * `s` (and `g` on a live runner): stop the live runner as `shiftwork stop` does. With one live,
+ * STOP is written (an earlier one is left as it is) so its shifts hand off and it exits; with none
+ * nothing is written — a STOP left behind would block the next run. The run state is read here,
+ * not from the last frame: a runner started a moment ago is found.
+ *
+ * @returns {Promise<{ written: boolean, pids: number[] }>}
+ */
+export async function stopLiveRunner(root) {
+	const run = await openRunState(root).read();
+	const pids = (run?.runners ?? []).filter((runner) => runner.live).map((runner) => runner.pid);
+	if (!pids.length) return { written: false, pids };
+	if (!existsSync(join(root, "STOP"))) await writeStopFile(root);
+	return { written: true, pids };
+}
+
+/**
+ * `x`: remove the STOP file, the operator's own decision to let runs start again. Kept while a
+ * runner is live: it is still stopping on that file, and removing it would call the stop off.
+ *
+ * @returns {Promise<{ removed: boolean, pid?: number }>}
+ */
+export async function removeStopFile(root) {
+	const run = await openRunState(root).read();
+	if (run?.live) return { removed: false, pid: run.pid };
+	await rm(join(root, "STOP"), { force: true });
+	return { removed: true };
 }

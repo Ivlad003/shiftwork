@@ -5,6 +5,7 @@ import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { stateDir, WORKER_PROMPT } from "./core/index.js";
 import { discoverOllamaModels, ollamaHost, ollamaUnavailableMessage, writeOllamaProvider } from "./ollama.js";
+import { firstTicketLines } from "./queue-summary.js";
 
 /** A starter config: every tier gets `model` when given, otherwise CHANGE-ME placeholders. */
 export function starterConfig(model) {
@@ -135,5 +136,24 @@ export async function init(argv, { root = process.cwd(), log = console.log, env 
 	}
 	log(`handoffs start a fresh context by default; set allowInPlace: true in ${configName} to restore in-place swaps`);
 	log('every ticket gets one review shift on the strongest configured tier, on its branch before it lands; turn reviews off with "review": false or "shiftwork run --no-review"');
-	if (!values.model) log(`\nNext: replace the CHANGE-ME models in ${configName} (see "pi --list-models"), then "shiftwork run --dry-run".`);
+	for (const line of nextSteps({ base, configName, model: values.model })) log(line);
+}
+
+/**
+ * What to do after `init`, as numbered steps that end in a first plan: the models to fill in
+ * (without `--model`), the first ticket with the smallest file the runner works (in a repo that
+ * has no tracker yet), and the command that shows its route without spending anything.
+ */
+function nextSteps({ base, configName, model }) {
+	const steps = [];
+	if (!model) steps.push([`Replace the CHANGE-ME models in ${configName} (see "pi --list-models").`]);
+	const tracked = existsSync(join(base, ".scratch")) || existsSync(join(base, "openspec", "changes"));
+	if (!tracked) steps.push(["Write the first ticket to .scratch/<feature>/issues/01-<slug>.md:", "", ...firstTicketLines("     "), ""]);
+	steps.push([
+		tracked
+			? '"shiftwork status" lists the tickets; "shiftwork run --dry-run" shows the route of each ready one and spends nothing.'
+			: '"shiftwork run --dry-run" shows the route it would take and spends nothing.',
+	]);
+	steps.push(['"shiftwork run" works the ready tickets; "shiftwork tui" shows them live.']);
+	return ["", "Next:", ...steps.flatMap(([first, ...rest], i) => [`  ${i + 1}. ${first}`, ...rest])];
 }

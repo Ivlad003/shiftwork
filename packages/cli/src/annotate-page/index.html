@@ -8,10 +8,11 @@
 </head>
 <body>
 <div id="app">
-	<aside id="left">
+	<aside id="left" aria-label="Files and contents">
 		<div class="tabs" role="tablist">
 			<button type="button" role="tab" data-pane="files" aria-selected="true">Files</button>
 			<button type="button" role="tab" data-pane="contents" aria-selected="false">Contents</button>
+			<button type="button" class="close-side" data-side="left" aria-label="Close files and contents" title="Close (Esc)">×</button>
 		</div>
 		<section id="files" class="pane">
 			<input id="file-filter" type="search" placeholder="Filter files" aria-label="Filter files" autocomplete="off">
@@ -23,9 +24,12 @@
 
 	<main id="center">
 		<header id="bar">
+			<button type="button" id="show-left" class="side-toggle" aria-controls="left" aria-expanded="false" title="Files and contents">Files</button>
 			<span id="doc-path"></span>
 			<span id="status" role="status" aria-live="polite"></span>
-			<button type="button" id="copy" title="Copy every file's annotations as text for an agent">Copy annotations</button>
+			<button type="button" id="retry" title="Send this page's annotations to the document again" hidden>Retry</button>
+			<button type="button" id="copy" title="Copy every file's annotations as text for an agent">Copy<span class="wide"> annotations</span></button>
+			<button type="button" id="show-right" class="side-toggle" aria-controls="right" aria-expanded="true" title="Annotations and search">Notes <span id="note-count" class="badge" hidden></span></button>
 			<button type="button" id="done" class="primary" title="Finish: the command prints the annotations and exits">Done</button>
 		</header>
 		<div id="banner" role="alert" hidden></div>
@@ -34,10 +38,11 @@
 		</div>
 	</main>
 
-	<aside id="right">
+	<aside id="right" aria-label="Annotations and search">
 		<div class="tabs" role="tablist">
 			<button type="button" role="tab" data-pane="marks" aria-selected="true">Annotations <span id="mark-count" class="badge" hidden></span></button>
 			<button type="button" role="tab" data-pane="search" aria-selected="false">Search</button>
+			<button type="button" class="close-side" data-side="right" aria-label="Close annotations and search" title="Close (Esc)">×</button>
 		</div>
 		<section id="marks" class="pane">
 			<p id="marks-empty" class="hint">Select text in the document, then pick a mark: <kbd>c</kbd> comment, <kbd>q</kbd> question, <kbd>d</kbd> delete, <kbd>v</kbd> verify, <kbd>u</kbd> unclear, <kbd>r</kbd> replace. <kbd>f</kbd> finds the selection in this file and the others.</p>
@@ -57,16 +62,35 @@
 	</aside>
 </div>
 
+<div id="scrim"></div>
+
 <div id="popover" role="dialog" aria-label="Annotate the selection" hidden>
 	<div id="pop-types"></div>
 	<div id="pop-note"></div>
 </div>
 
-<div id="finished" hidden>
+<div id="leave" class="overlay" role="dialog" aria-modal="true" aria-labelledby="leave-title" aria-describedby="leave-text" hidden>
 	<div class="sheet">
-		<h2>Done</h2>
-		<p>The annotations are saved in the documents, and the command has printed them. You can close this tab.</p>
-		<button type="button" id="finished-back">Back to the page</button>
+		<h2 id="leave-title">A note is not saved yet</h2>
+		<p id="leave-text"></p>
+		<div class="row">
+			<button type="button" id="leave-stay">Stay</button>
+			<button type="button" id="leave-discard">Discard</button>
+			<button type="button" id="leave-save" class="primary">Save</button>
+		</div>
+	</div>
+</div>
+
+<div id="finished" class="overlay" role="dialog" aria-modal="true" aria-labelledby="finished-title" aria-describedby="finished-text" hidden>
+	<div class="sheet">
+		<h2 id="finished-title">Done</h2>
+		<p id="finished-text"></p>
+		<p class="hint">The page's server has stopped with the command: this tab can still be read, not changed.</p>
+		<div class="row">
+			<button type="button" id="finished-back">Back to the page (read-only)</button>
+			<button type="button" id="finished-copy" class="primary">Copy the annotations</button>
+		</div>
+		<p id="finished-copied" class="hint" role="status" aria-live="polite"></p>
 	</div>
 </div>
 

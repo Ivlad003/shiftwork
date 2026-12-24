@@ -26,7 +26,9 @@ async function repo(tickets) {
 	return root;
 }
 
-const t = (n, title, extra = "") => `# ${n}: ${title}\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n${extra}\n`;
+// A ticket as the runner can finish it by itself: with a Verify line (one without is marked `verify=manual`, tested below).
+const t = (n, title, extra = "") => `# ${n}: ${title}\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Verify:** \`npm test\`\n${extra}\n`;
+const bare = (n, title) => `# ${n}: ${title}\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n`;
 
 test("init writes config, worker prompt and pi compaction settings, and keeps them on re-run", async () => {
 	const root = await repo({});
@@ -120,8 +122,8 @@ test("a dry run shows type (jev) for classified tickets", async () => {
 	const lines = [];
 	await dryRunFrontier({
 		tickets: [
-			{ feature: "f", number: "01", title: "Commit it", type: "git", skills: [], verify: [], blockedBy: [] },
-			{ feature: "f", number: "02", title: "Build it", skills: [], verify: [], blockedBy: [] },
+			{ feature: "f", number: "01", title: "Commit it", type: "git", skills: [], verify: ["npm test"], blockedBy: [] },
+			{ feature: "f", number: "02", title: "Build it", skills: [], verify: ["npm test"], blockedBy: [] },
 		],
 		config,
 		classifyTicket: async () => ({ type: "git", complexity: "standard" }),
@@ -141,8 +143,8 @@ test("a dry run goes on past a ticket the planner refuses, saying why", async ()
 	const lines = [];
 	await dryRunFrontier({
 		tickets: [
-			{ feature: "f", number: "01", title: "Wrong skills", type: "code", skills: ["no-such-group"], verify: [], blockedBy: [] },
-			{ feature: "f", number: "02", title: "Build it", type: "code", skills: [], verify: [], blockedBy: [] },
+			{ feature: "f", number: "01", title: "Wrong skills", type: "code", skills: ["no-such-group"], verify: ["npm test"], blockedBy: [] },
+			{ feature: "f", number: "02", title: "Build it", type: "code", skills: [], verify: ["npm test"], blockedBy: [] },
 		],
 		config,
 		log: (line) => lines.push(line),
@@ -386,7 +388,7 @@ test("run --dry-run with focus on shows a focus column per ticket, and writes ne
 test("a dry run's focus column counts a listed resolved blocker, and says off for a ticket its Focus line or a filter leaves out", async () => {
 	const root = await repo({
 		"f/01-base.md": "# 01: Base\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
-		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n",
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n",
 		"f/03-off.md": t("03", "Not this one", "**Focus:** off"),
 		"f/04-docs.md": t("04", "Write it", "**Type:** docs"),
 		"f/05-maybe.md": t("05", "Maybe", "**Focus:** maybe"),
@@ -420,7 +422,7 @@ test("a dry run's focus column counts a listed resolved blocker, and says off fo
 test("a dry run's focus column names the arm the run would report: shadow and control from the config, (ticket) from a Focus line, and an ignored value on an off or failed column", async () => {
 	const root = await repo({
 		"f/01-base.md": "# 01: Base\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
-		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n",
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n",
 		"f/03-on.md": t("03", "Turn it on", "**Focus:** on"),
 		"f/04-shadow.md": t("04", "Watch it", "**Focus:** shadow"),
 		"f/05-docs.md": t("05", "Write it", "**Type:** docs\n**Focus:** maybe"),
@@ -579,7 +581,7 @@ test("a dry run's focus column without a tracker reads the ticket's own file as 
 test("collectDryRunLines gives the focus column the tickets the tracker lists: a resolved blocker outside the frontier is a pointer", async () => {
 	const root = await repo({
 		"f/01-base.md": "# 01: Base\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
-		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Type:** code\n",
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n**Type:** code\n",
 		// Another feature's resolved 01: features reuse numbers, and as in the run it is not 02's blocker.
 		"g/01-other.md": "# 01: Other\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n",
 	});
@@ -683,4 +685,104 @@ test("dualColumn names the two candidates and the merge tier of a dual ticket, n
 	assert.equal(dualColumn({}, { ...ticket, dual: undefined }, route), undefined);
 	assert.equal(dualColumn({ dual: { enabled: true } }, { ...ticket, type: "plan", dual: undefined }, route), undefined);
 	assert.match(formatDryRunLine({ feature: "f", number: "01", type: "code", title: "T" }, { type: "code", tier: "s", model: "m", thinking: "low" }, undefined, "a + b → merge p"), /  dual=a \+ b → merge p  T$/);
+});
+
+test("init ends with numbered next steps: the first ticket's file when the repo has no tracker yet", async () => {
+	const fresh = await repo({});
+	const { stdout } = await exec(["init", "--dir", fresh, "--model", "prov/model-a"]);
+	const next = stdout.slice(stdout.indexOf("\nNext:"));
+	assert.match(next, /1\. Write the first ticket to \.scratch\/<feature>\/issues\/01-<slug>\.md:/);
+	assert.match(next, /\*\*Status:\*\* ready-for-agent\n +\*\*Verify:\*\* `<a command that passes/);
+	assert.match(next, /2\. "shiftwork run --dry-run" shows the route it would take and spends nothing\./);
+	assert.match(next, /3\. "shiftwork run" works the ready tickets; "shiftwork tui" shows them live\./);
+	assert.doesNotMatch(next, /CHANGE-ME/);
+
+	// Without --model the models come first; with tickets already there, no template.
+	const tracked = await repo({ "f/01-code.md": t("01", "Build it") });
+	const second = (await exec(["init", "--dir", tracked])).stdout;
+	const steps = second.slice(second.indexOf("\nNext:"));
+	assert.match(steps, /1\. Replace the CHANGE-ME models in /);
+	assert.match(steps, /2\. "shiftwork status" lists the tickets; "shiftwork run --dry-run" shows the route of each ready one and spends nothing\./);
+	assert.doesNotMatch(steps, /Write the first ticket/);
+});
+
+test("run --dry-run marks a ticket with no Verify line verify=manual and explains it once", async () => {
+	const root = await repo({
+		"f/01-checked.md": t("01", "Checked"),
+		"f/02-bare.md": bare("02", "Bare"),
+		"f/03-bare.md": bare("03", "Bare too"),
+	});
+	await exec(["init", "--dir", root, "--model", "prov/model-a"]);
+	const lines = (await exec(["run", "--dry-run", "--dir", root])).stdout.trimEnd().split("\n");
+	assert.match(lines.find((line) => line.startsWith("f/01")), / {2}review=premium \(before land\) {2}Checked$/);
+	assert.match(lines.find((line) => line.startsWith("f/02")), / {2}verify=manual {2}Bare$/);
+	assert.match(lines.find((line) => line.startsWith("f/03")), / {2}verify=manual {2}Bare too$/);
+	assert.equal(
+		lines.at(-1),
+		"verify=manual (f/02, f/03): no Verify commands, so the shift ends needs-info for a human to check; add a **Verify:** `<command>` line to the ticket to let it resolve by itself",
+	);
+	assert.equal(lines.filter((line) => line.startsWith("verify=manual")).length, 1);
+});
+
+test("run --dry-run --ticket plans that one ticket with its Verify commands, and is refused like the run would be", async () => {
+	const root = await repo({
+		"f/01-base.md": t("01", "Base"),
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n",
+		"g/01-other.md": t("01", "Other"),
+	});
+	await exec(["init", "--dir", root, "--model", "prov/model-a"]);
+
+	const one = (await exec(["run", "--dry-run", "--ticket", "f/01", "--dir", root])).stdout;
+	assert.match(one, /^f\/01 {2}type=code \(default\) .* {2}Base\n {2}verify: npm test\n/m);
+	assert.doesNotMatch(one, /g\/01|f\/02/, "the other tickets are not in the plan of this run");
+
+	const blocked = await exec(["run", "--dry-run", "--ticket", "f/02", "--dir", root]).catch((error) => error);
+	assert.equal(blocked.code, 1);
+	assert.match(blocked.stderr, /--ticket f\/02 is not on the frontier: blocked by 01/);
+	assert.doesNotMatch(blocked.stdout, /f\/01 {2}type=/);
+
+	const missing = await exec(["run", "--dry-run", "--ticket", "f/99", "--dir", root]).catch((error) => error);
+	assert.equal(missing.code, 1);
+	assert.match(missing.stderr, /--ticket f\/99 is not on the frontier: no such ticket/);
+
+	// --feature narrows the plan the same way the run would.
+	const feature = (await exec(["run", "--dry-run", "--feature", "g", "--dir", root])).stdout;
+	assert.match(feature, /^g\/01 {2}/m);
+	assert.doesNotMatch(feature, /^f\/0/m);
+});
+
+test("run --dry-run on an empty frontier says why nothing is ready", async () => {
+	const none = await repo({});
+	await exec(["init", "--dir", none, "--model", "prov/model-a"]);
+	const empty = (await exec(["run", "--dry-run", "--dir", none])).stdout;
+	assert.match(empty, /Nothing to do: the frontier is empty\.\n {2}No tickets yet\. Write the first one to \.scratch\/<feature>\/issues\/01-<slug>\.md:/);
+
+	const waiting = await repo({
+		"f/01-ask.md": "# 01: Ask\n\n**Blocked by:** None (can start immediately)\n\n**Status:** needs-info\n",
+		"f/02-next.md": "# 02: Next\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Verify:** `npm test`\n",
+	});
+	await exec(["init", "--dir", waiting, "--model", "prov/model-a"]);
+	const blocked = (await exec(["run", "--dry-run", "--dir", waiting])).stdout;
+	assert.match(blocked, /Nothing to do: the frontier is empty\./);
+	assert.match(blocked, /1 waits for a blocker: f\/02 ← 01 \(needs-info\)\. It starts once the blocker is resolved\./);
+	assert.match(blocked, /1 needs your answer \(needs-info\): f\/01\./);
+
+	const done = await repo({ "f/01-done.md": "# 01: Done\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n" });
+	await exec(["init", "--dir", done, "--model", "prov/model-a"]);
+	assert.match((await exec(["run", "--dry-run", "--dir", done])).stdout, /Nothing to do: the frontier is empty\.\n {2}The one ticket is resolved\./);
+});
+
+test("every command answers --help with its own help and exit 0", async () => {
+	for (const command of ["status", "init", "feature", "tickets", "run", "github", "graph", "skills", "reflect", "migrate"]) {
+		for (const flag of ["--help", "-h"]) {
+			const { stdout, stderr } = await exec([command, flag]);
+			assert.equal(stderr, "", `${command} ${flag}`);
+			assert.match(stdout, new RegExp(`^shiftwork ${command}\\n\\nUsage:\\n {2}shiftwork ${command}`), `${command} ${flag} starts with its own usage`);
+			assert.match(stdout, /"shiftwork --help" lists every command\.|Run options:/, `${command} ${flag}`);
+		}
+	}
+	// The command's own lines only: status' help does not carry the run options or another command.
+	const status = (await exec(["status", "--help"])).stdout;
+	assert.doesNotMatch(status, /shiftwork init|--parallel/);
+	assert.match((await exec(["run", "--help"])).stdout, /--dry-run +Print the route of each frontier ticket; spend nothing\. With\n +--ticket or --feature: only that ticket/);
 });

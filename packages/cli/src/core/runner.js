@@ -162,8 +162,9 @@ export function ticketSection(text, ticket) {
  * reason it is refused (`blocked by 02`, `status resolved`, `claimed by pid 123`): a ticket
  * that is not on the frontier is refused before anything is claimed or written.
  * A ticket whose claim is stale is on the frontier: the tracker reopens it.
+ * Exported for `run --dry-run --ticket`: the plan checks its target as the run does.
  */
-async function chosenTicket(tracker, spec) {
+export async function chosenTicket(tracker, spec) {
 	const { feature, number } = parseTicketSpec(spec);
 	const tickets = await tracker.list();
 	const ticket = tickets.find((t) => t.feature === feature && t.number === number);
@@ -998,11 +999,12 @@ async function workTicket({ root, ticket, tracker, backend, verify, contextGate,
 		// A research rollback (`<shiftwork:needs-research/>`): what is missing is reading, not a human's
 		// answer. A research ticket is filed in the feature and blocks this one, which stays ready, its
 		// branch kept: the frontier works the research first. Not a failed attempt. Once per ticket — a
-		// second one, or a tracker that cannot file tickets (OpenSpec), asks a human instead.
+		// second one, or a tracker that cannot file tickets (OpenSpec), asks a human instead. So does a
+		// research ticket's own marker: research that files research is a chain nothing in a run ends.
 		if (shift.needsInfo === null && shift.needsResearch !== null && shift.needsResearch !== undefined) {
 			const reason = shift.needsResearch || "the agent asked for research";
 			const rolledBack = /^- Outcome: needs-research: /m.test(sectionOf(await readFile(ticket.path, "utf8")));
-			if (rolledBack || typeof tracker.createTicket !== "function" || typeof tracker.addBlocker !== "function") shift.needsInfo = reason;
+			if (rolledBack || ticket.type === "research" || typeof tracker.createTicket !== "function" || typeof tracker.addBlocker !== "function") shift.needsInfo = reason;
 			else {
 				const research = await fileResearchTicket(tracker, ticket, { reason });
 				await tracker.addBlocker(ticket, research.number);
@@ -2445,9 +2447,9 @@ function nextReviewRoute(route, config, review) {
 
 /** The `- Follow-up:` line of a review comment or a landing note. */
 function followUpLine(followUp) {
-	return followUp.created
-		? `- Follow-up: ${followUp.feature}/${followUp.number} — ${followUp.title}`
-		: `- Follow-up: not filed — this tracker cannot create tickets; file it manually: ${followUp.title}`;
+	if (followUp.created) return `- Follow-up: ${followUp.feature}/${followUp.number} — ${followUp.title}`;
+	const why = followUp.chained ? "the reviewed ticket is a follow-up itself, and a follow-up files none of its own" : "this tracker cannot create tickets";
+	return `- Follow-up: not filed — ${why}; file it manually: ${followUp.title}`;
 }
 
 /** File the research ticket of a research rollback: `Type: research`, writing the feature's
@@ -2464,7 +2466,20 @@ async function fileResearchTicket(tracker, ticket, { reason }) {
 	});
 }
 
-/** File the follow-up ticket: a new ticket in the feature, blocked by nothing, with the reviewed ticket's verify gate. */
+/** How a follow-up ticket's `What to build` names the review that filed it (`createFollowUp` writes it). */
+const FILED_BY_REVIEW = /^\*\*What to build:\*\* .*Filed by the review of \S+\/\S+ — see its "### Review" block in /m;
+
+/** Whether a review filed this ticket: read from its own text, above its comments. */
+async function isFollowUp(ticket) {
+	const text = await readFile(ticket.path, "utf8").catch(() => "");
+	return FILED_BY_REVIEW.test(text.split(/^## Comments\s*$/m)[0]);
+}
+
+/**
+ * File the follow-up ticket: a new ticket in the feature, blocked by nothing, with the reviewed
+ * ticket's verify gate. One level only: the review of a follow-up files none (`chained`), or a
+ * reviewer that always finds one more thing would keep a run working new tickets with no end.
+ */
 async function createFollowUp(tracker, ticket, { root, type, reason, verify }) {
 	const title = truncate(`Follow-up to ${ticket.feature}/${ticket.number}: ${reason}`, 80);
 	const what =
@@ -2472,6 +2487,7 @@ async function createFollowUp(tracker, ticket, { root, type, reason, verify }) {
 	if (typeof tracker.createTicket !== "function") {
 		return { created: false, feature: ticket.feature, title, what };
 	}
+	if (await isFollowUp(ticket)) return { created: false, chained: true, feature: ticket.feature, title, what };
 	return { ...(await tracker.createTicket(ticket.feature, { title, what, type, verify })), created: true };
 }
 

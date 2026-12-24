@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openRunState, RESOLVED } from "../src/core/index.js";
 import { collectDryRunLines } from "../src/dry-run.js";
-import { createTuiControls, decodeKeys, githubRows, mouseAction, queueRows, reduceKey, reduceMouse, resolvedRows, STOP_FILE_REFUSAL, startDetachedRunner, writeStopFile } from "../src/tui-controls.js";
+import { createTuiControls, decodeKeys, githubRows, mouseAction, queueRows, reduceKey, reduceMouse, removeStopFile, resolvedRows, runQueuePreview, runTarget, STOP_FILE_REFUSAL, startDetachedRunner, stopLiveRunner, writeStopFile } from "../src/tui-controls.js";
 
 const stubRunner = fileURLToPath(new URL("./fixtures/stub-runner.js", import.meta.url));
 const argvRunner = fileURLToPath(new URL("./fixtures/argv-runner.js", import.meta.url));
@@ -26,14 +26,46 @@ async function waitFor(check, timeoutMs = 15_000) {
 
 const idle = { run: null, features: [], featureFilter: null, notice: null, dryRun: null };
 
-test("reducer: r starts a runner, scoped to the feature filter", () => {
-	const { state, effects } = reduceKey(idle, "r");
-	assert.deepEqual(effects, [{ type: "start-runner", feature: null }]);
-	assert.match(state.notice, /starting/);
+test("reducer: r asks first, then starts a runner, scoped to the feature filter", () => {
+	const asked = reduceKey(idle, "r");
+	assert.deepEqual(asked.effects, []); // one key does not start the whole queue
+	assert.deepEqual(asked.state.confirm, { type: "run-queue", feature: null });
+	assert.match(asked.state.notice, /^press r again to run the whole queue \(esc cancels\)/);
 	assert.equal(idle.notice, null); // the input state is never mutated
 
-	const scoped = reduceKey({ ...idle, featureFilter: "orch" }, "r");
+	const { state, effects } = reduceKey(asked.state, "r");
+	assert.deepEqual(effects, [{ type: "start-runner", feature: null }]);
+	assert.match(state.notice, /starting/);
+	assert.equal(state.confirm, null);
+
+	const scoped = reduceKey(reduceKey({ ...idle, featureFilter: "orch" }, "r").state, "r");
 	assert.deepEqual(scoped.effects, [{ type: "start-runner", feature: "orch" }]);
+});
+
+test("reducer: r's question says what would run; esc cancels it and any other key drops it", () => {
+	const d = frame();
+	const asked = reduceKey(idle, "r", d);
+	assert.equal(asked.state.notice, "press r again to run the whole queue (esc cancels): 2 ready, demo/01 first, 1 waits behind");
+	assert.equal(asked.state.notice, runQueuePreview(d));
+	assert.equal(reduceKey({ ...idle, featureFilter: "other" }, "r", d).state.notice, "press r again to run feature other (esc cancels): 1 ready, other/01 first");
+	assert.match(runQueuePreview({ tickets: [], frontier: [] }), /nothing is ready now$/);
+
+	const cancelled = reduceKey(asked.state, "esc", d);
+	assert.deepEqual(cancelled.effects, []);
+	assert.equal(cancelled.state.confirm, null);
+	assert.equal(cancelled.state.notice, "not started");
+
+	// Another key answers "no" and does its own work: the question leaves, the next r asks again.
+	const moved = reduceKey(asked.state, "down", d);
+	assert.equal(moved.state.confirm, null);
+	assert.equal(moved.state.notice, null);
+	assert.equal(moved.state.cursor.queue, 1);
+	assert.deepEqual(reduceKey(moved.state, "r", d).effects, []);
+
+	// A filter changed since the question is another question.
+	const refiltered = reduceKey({ ...asked.state, featureFilter: "demo" }, "r", d);
+	assert.deepEqual(refiltered.effects, []);
+	assert.match(refiltered.state.notice, /run feature demo/);
 });
 
 test("reducer: a second r while a runner is live is refused (spec story 28)", () => {
@@ -43,20 +75,83 @@ test("reducer: a second r while a runner is live is refused (spec story 28)", ()
 	assert.match(state.notice, /already working \(pid 42\)/);
 });
 
-test("reducer: s stops with a handoff; the notice says who finishes the shift", () => {
+test("reducer: s asks the executor to stop; whether a runner is live is read there", () => {
 	const live = reduceKey({ ...idle, run: { pid: 42, live: true } }, "s");
 	assert.deepEqual(live.effects, [{ type: "stop-runner" }]);
-	assert.match(live.state.notice, /STOP file written · runner pid 42 hands off and stops/);
+	assert.equal(live.state.notice, "stopping…");
 
-	const noRunner = reduceKey(idle, "s");
-	assert.deepEqual(noRunner.effects, [{ type: "stop-runner" }]);
-	assert.match(noRunner.state.notice, /STOP file written \(no live runner\)/);
+	// No live runner in this frame: one started a moment ago is still found when the effect runs.
+	assert.deepEqual(reduceKey(idle, "s").effects, [{ type: "stop-runner" }]);
 });
 
-test("reducer: d asks for a dry-run and shows a pending panel", () => {
+test("reducer: a STOP file refuses r, n and g with the way out; x removes it unless a runner is stopping on it", () => {
+	const d = { ...frame(), stopFile: true };
+	for (const key of ["r", "n", "g"]) {
+		const refused = reduceKey({ ...idle, tab: "queue", cursor: { queue: 1 } }, key, d);
+		assert.deepEqual(refused.effects, [], key);
+		assert.equal(refused.state.notice, STOP_FILE_REFUSAL, key);
+		assert.equal(refused.state.confirm, null, key);
+	}
+	assert.ok(`» ${STOP_FILE_REFUSAL}`.length <= 80, "the refusal fits 80 columns with its way out");
+
+	const cleared = reduceKey(idle, "x", d);
+	assert.deepEqual(cleared.effects, [{ type: "clear-stop" }]);
+	const stopping = reduceKey({ ...idle, run: { pid: 42, live: true } }, "x", d);
+	assert.deepEqual(stopping.effects, []);
+	assert.match(stopping.state.notice, /runner pid 42 is still stopping: STOP stays/);
+	const none = reduceKey(idle, "x", frame());
+	assert.deepEqual(none.effects, []);
+	assert.equal(none.state.notice, "no STOP file to remove");
+});
+
+test("reducer: d asks for a dry-run and opens the plan, pending", () => {
 	const { state, effects } = reduceKey({ ...idle, featureFilter: "orch" }, "d");
 	assert.deepEqual(effects, [{ type: "dry-run", feature: "orch" }]);
-	assert.deepEqual(state.dryRun, { pending: true });
+	assert.deepEqual(state.dryRun, { pending: true, open: true, at: 0 });
+});
+
+test("reducer: the open plan covers the list — ↑↓ scroll it, row keys wait, esc and a tab key close it", () => {
+	const d = frame();
+	const open = { ...idle, tab: "queue", features: ["demo", "other"], dryRun: { lines: ["a", "b", "c"], open: true, at: 0 } };
+	let state = reduceKey(open, "down", d).state;
+	assert.equal(state.dryRun.at, 1);
+	assert.equal(state.cursor.queue, 0); // the list under the plan does not move
+	state = reduceKey(reduceKey(state, "down", d).state, "down", d).state;
+	assert.equal(state.dryRun.at, 2); // kept inside the plan's lines
+	assert.equal(reduceKey(state, "up", d).state.dryRun.at, 1);
+	assert.equal(reduceMouse(open, { type: "wheel", delta: 2 }, d).state.dryRun.at, 2);
+
+	for (const key of ["n", "p", "a", "enter", "left", "right", "/"]) {
+		const waits = reduceKey(open, key, d);
+		assert.deepEqual(waits.effects, [], key);
+		assert.equal(waits.state.notice, "esc closes the plan first", key);
+		assert.equal(waits.state.dryRun.open, true, key);
+	}
+
+	// Closed, the plan keeps its lines: a ticket's details still show its route.
+	assert.deepEqual(reduceKey(open, "esc", d).state.dryRun, { lines: ["a", "b", "c"], open: false, at: 0 });
+	assert.equal(reduceKey(open, "2", d).state.dryRun.open, false);
+	assert.equal(reduceMouse(open, { type: "click", tab: "queue" }, d).state.dryRun.open, false);
+
+	// Another filter is another plan.
+	const refiltered = reduceKey(open, "f", d);
+	assert.deepEqual(refiltered.effects, [{ type: "dry-run", feature: "demo" }]);
+	assert.deepEqual(refiltered.state.dryRun, { pending: true, open: true, at: 0 });
+});
+
+test("runTarget: the ticket n would start now, or null when n would be refused", () => {
+	const d = frame();
+	const at = (queue, extra = {}) => ({ ...idle, tab: "queue", cursor: { queue }, ...extra });
+	assert.equal(runTarget(d, at(0)), null); // a feature row
+	assert.equal(runTarget(d, at(1)), "demo/01");
+	assert.equal(runTarget(d, at(2)), null); // blocked: not on the frontier
+	assert.equal(runTarget(d, at(0, { details: "other/01" })), "other/01"); // the ticket on screen
+	assert.equal(runTarget({ ...d, stopFile: true }, at(1)), null);
+	assert.equal(runTarget({ ...d, run: { pid: 7, live: true } }, at(1)), null);
+	assert.equal(runTarget(d, at(1, { dryRun: { lines: [], open: true, at: 0 } })), null);
+	assert.equal(runTarget(d, at(1, { tab: "agents" })), null);
+	const paused = { ...d, tickets: d.tickets.map((t) => (t.feature === "demo" ? { ...t, featurePaused: true } : t)) };
+	assert.equal(runTarget(paused, at(1)), null);
 });
 
 test("reducer: f cycles the feature filter through all features and back to all", () => {
@@ -74,7 +169,7 @@ test("reducer: f cycles the feature filter through all features and back to all"
 test("reducer: q and Ctrl-C quit; any other key is ignored", () => {
 	assert.deepEqual(reduceKey(idle, "q").effects, [{ type: "quit" }]);
 	assert.deepEqual(reduceKey(idle, "\x03").effects, [{ type: "quit" }]);
-	const { state, effects } = reduceKey(idle, "x");
+	const { state, effects } = reduceKey(idle, "z");
 	assert.deepEqual(effects, []);
 	assert.deepEqual(state, idle);
 });
@@ -119,9 +214,13 @@ test("r starts the stub runner detached; s stops it with a STOP file", async () 
 	controls.setDashboard({ run: null, tickets: [{ feature: "demo", number: "07" }] });
 	await controls.handleKey("f"); // filter: demo — the run is scoped to it
 
+	assert.deepEqual(await controls.handleKey("r"), []); // asked first: nothing has started
+	assert.match(controls.view.notice, /^press r again to run feature demo/);
+	assert.equal(await openRunState(root).read(), null);
 	const effects = await controls.handleKey("r");
 	assert.deepEqual(effects, [{ type: "start-runner", feature: "demo" }]);
 	assert.match(controls.view.notice, /runner started \(pid \d+\) · logs: logs\/runner-.*\.log/);
+	assert.equal(controls.view.confirm, null);
 
 	// The runner is its own process, live in the run state, and got the feature filter.
 	const state = await waitFor(async () => {
@@ -135,6 +234,7 @@ test("r starts the stub runner detached; s stops it with a STOP file", async () 
 	// s writes the STOP file; the stub runner hands off and exits.
 	await controls.handleKey("s");
 	assert.match(await readFile(join(root, "STOP"), "utf8"), /Stopped from shiftwork tui/);
+	assert.match(controls.view.notice, /^STOP file written · runner pid \d+ hands off and stops$/);
 	const finished = await waitFor(async () => {
 		const s = await openRunState(root).read();
 		return s && !s.live && s.stoppedReason ? s : false;
@@ -148,8 +248,12 @@ test("a second runner is refused: no new process, a warning notice", async () =>
 	controls.setDashboard({ run: null, tickets: [] });
 
 	await controls.handleKey("r");
+	await controls.handleKey("r"); // the question's yes
 	const first = await openRunState(root).read();
-	controls.setDashboard({ run: first, tickets: [] }); // the next frame would see the live runner
+	// Even before the next frame the controls know the runner they started is live.
+	assert.deepEqual(await controls.handleKey("r"), []);
+	assert.match(controls.view.notice, /already working \(pid \d+\)/);
+	controls.setDashboard({ run: first, tickets: [] }); // the next frame sees the live runner
 
 	const effects = await controls.handleKey("r");
 	assert.deepEqual(effects, []);
@@ -165,7 +269,7 @@ test("a second runner is refused: no new process, a warning notice", async () =>
 	await waitFor(async () => !(await openRunState(root).read())?.live);
 });
 
-test("starting refuses while a STOP file is there and leaves it alone; the notice says to delete it", async () => {
+test("starting refuses while a STOP file is there and leaves it alone; the notice says how to remove it", async () => {
 	const root = await repo({});
 	await writeFile(join(root, "STOP"), "an operator's stop\n");
 	const res = await startDetachedRunner(root, { bin: stubRunner });
@@ -175,10 +279,56 @@ test("starting refuses while a STOP file is there and leaves it alone; the notic
 	assert.equal(await readFile(join(root, "STOP"), "utf8"), "an operator's stop\n");
 	assert.equal(await openRunState(root).read(), null, "no runner was claimed");
 
+	// The frame knows about the file: r is refused before it asks anything.
 	const controls = stubControls(root);
+	controls.setDashboard({ run: null, tickets: [], stopFile: true });
+	assert.deepEqual(await controls.handleKey("r"), []);
+	assert.equal(controls.view.notice, STOP_FILE_REFUSAL);
+	assert.equal(controls.view.confirm, null);
+
+	// A file that appeared since the last frame: the start itself refuses, with the same words.
 	controls.setDashboard({ run: null, tickets: [] });
 	await controls.handleKey("r");
+	await controls.handleKey("r");
 	assert.equal(controls.view.notice, STOP_FILE_REFUSAL);
+	assert.equal(await readFile(join(root, "STOP"), "utf8"), "an operator's stop\n");
+});
+
+test("s with no live runner writes no STOP file, as shiftwork stop: the next run can start", async () => {
+	const root = await repo({});
+	const controls = stubControls(root);
+	controls.setDashboard({ run: null, tickets: [] });
+	assert.deepEqual(await controls.handleKey("s"), [{ type: "stop-runner" }]);
+	assert.equal(existsSync(join(root, "STOP")), false);
+	assert.equal(controls.view.notice, "no runner is running: nothing to stop (STOP not written)");
+	assert.deepEqual(await stopLiveRunner(root), { written: false, pids: [] });
+
+	// So the next run starts: nothing is left in its way.
+	await controls.handleKey("r");
+	await controls.handleKey("r");
+	assert.match(controls.view.notice, /runner started \(pid \d+\)/);
+	await writeStopFile(root); // let the stub exit
+	await waitFor(async () => !(await openRunState(root).read())?.live);
+});
+
+test("x removes a STOP file so a run can start again; a runner still stopping on it keeps it", async () => {
+	const root = await repo({});
+	await writeFile(join(root, "STOP"), "an operator's stop\n");
+	const controls = stubControls(root);
+	controls.setDashboard({ run: null, tickets: [], stopFile: true });
+	assert.deepEqual(await controls.handleKey("x"), [{ type: "clear-stop" }]);
+	assert.equal(existsSync(join(root, "STOP")), false);
+	assert.equal(controls.view.notice, "STOP file removed: a run can start again");
+
+	// A live runner (this process, in the run state) is stopping on the file: it stays.
+	await writeFile(join(root, "STOP"), "stopping\n");
+	await mkdir(join(root, ".shiftwork"), { recursive: true });
+	await writeFile(join(root, ".shiftwork", "shiftwork-run.json"), JSON.stringify({ runners: [{ pid: process.pid, running: true, startedAt: new Date().toISOString() }] }));
+	assert.deepEqual(await removeStopFile(root), { removed: false, pid: process.pid });
+	assert.equal(existsSync(join(root, "STOP")), true);
+	// And s on that runner leaves an earlier STOP file as it is.
+	assert.deepEqual(await stopLiveRunner(root), { written: true, pids: [process.pid] });
+	assert.equal(await readFile(join(root, "STOP"), "utf8"), "stopping\n");
 });
 
 test("two starts at once spawn one runner: the second is refused while the first is starting", async () => {
@@ -210,6 +360,16 @@ test("d fills the dry-run panel with the route of each frontier ticket", async (
 	const effects = await controls.handleKey("d");
 	assert.deepEqual(effects, [{ type: "dry-run", feature: null }]);
 	assert.match(controls.view.dryRun.lines.join("\n"), /demo\/07 {2}type=git {2}tier=quick {2}model=fake\/m1/);
+	assert.equal(controls.view.dryRun.open, true); // the plan is on screen, not only in a ticket's details
+
+	// Closed while it was being planned: the answer does not bring it back.
+	let finish;
+	const slow = createTuiControls({ root, plan: () => new Promise((resolve) => (finish = () => resolve(["late"]))) });
+	const planning = slow.handleKey("d");
+	await slow.handleKey("esc");
+	finish();
+	await planning;
+	assert.deepEqual(slow.view.dryRun, { lines: ["late"], open: false, at: 0 });
 });
 
 test("d scopes the dry-run to the feature filter", async () => {
@@ -318,6 +478,7 @@ test("queueRows: feature folders then their tickets, counts, the frontier and th
 		claim: null,
 		label: "● next #1", // on the frontier: first in the order the runner will take it
 		tone: "next",
+		manual: true, // ready with no Verify: a shift can only hand it to a human
 	});
 	assert.deepEqual(rows[2], {
 		kind: "ticket",
@@ -333,8 +494,13 @@ test("queueRows: feature folders then their tickets, counts, the frontier and th
 		claim: null,
 		label: "▶ working fake/m1", // a live worker holds it (story 3)
 		tone: "working",
+		manual: true,
 	});
 	assert.equal(rows[3].status, "resolved");
+	assert.equal(rows[3].manual, false); // resolved: nothing is left to check
+	// A verify gate takes the mark away.
+	d.tickets[0].verify = ["npm test"];
+	assert.equal(queueRows(d, {})[1].manual, false);
 	assert.equal(rows[3].label, "✔ done");
 	assert.equal(rows[3].tone, "done");
 	assert.equal(rows[3].frontier, false);
@@ -496,6 +662,7 @@ test("queueRows skips fully resolved features; resolvedRows lists only them, sam
 		claim: null,
 		label: "✔ done",
 		tone: "done",
+		manual: false,
 	});
 
 	// Both honour collapsed and featureFilter like the Queue always has.
@@ -927,7 +1094,7 @@ test("reducer: g toggles dark-factory — start-runner with darkFactory when idl
 	const run = { pid: 42, live: true, running: true, mode: "dark-factory" };
 	const stop = reduceKey({ ...idle, run }, "g");
 	assert.deepEqual(stop.effects, [{ type: "stop-runner" }]);
-	assert.match(stop.state.notice, /STOP file written · runner pid 42 hands off and stops/);
+	assert.equal(stop.state.notice, "stopping…");
 });
 
 test("g's start effect is wired through the controls with darkFactory, like n's", async () => {

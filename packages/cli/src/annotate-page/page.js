@@ -48,17 +48,30 @@ const state = {
 	index: null,
 	marks: [],
 	active: -1,
-	editing: -1,
+	editing: null, // the mark whose note is being edited in its card
+	typed: null, // what has been typed into that note so far: it outlives the list being drawn again
 	pending: null, // the selection being annotated: { start, end, range }
 	find: { query: "", hits: [], current: -1, found: null }, // `found`: the server's last answer
+	unsaved: false, // the last save of this document failed: its marks are on this page only
+	ended: null, // Done's answer, once the session is over: { annotations, documents, text }
 };
 
+const ENDED = "This session has ended: the page can be read, not changed. Run shiftwork annotate again to go on.";
+
 async function api(method, url, body) {
-	const response = await fetch(url, {
-		method,
-		headers: body === undefined ? {} : { "Content-Type": "application/json" },
-		body: body === undefined ? undefined : JSON.stringify(body),
-	});
+	// The server stopped with the command: say so, not that a request failed.
+	if (state.ended) throw new Error(ENDED);
+	let response;
+	try {
+		response = await fetch(url, {
+			method,
+			headers: body === undefined ? {} : { "Content-Type": "application/json" },
+			body: body === undefined ? undefined : JSON.stringify(body),
+		});
+	} catch {
+		// The browser's own words ("Failed to fetch") do not say what happened or what to do.
+		throw Object.assign(new Error("cannot reach shiftwork annotate (is the command still running?)"), { offline: true });
+	}
 	const data = await response.json().catch(() => ({}));
 	if (!response.ok) throw Object.assign(new Error(data.error ?? `${method} ${url}: ${response.status}`), { status: response.status, data });
 	return data;
@@ -241,13 +254,27 @@ function activate(index, { scroll = false, reveal = false } = {}) {
 	if (scroll && mark?.range) scrollToRange(mark.range);
 	if (reveal) {
 		showPane("marks");
+		revealRight();
 		$("mark-list").children[index]?.scrollIntoView({ block: "nearest" });
 	}
 }
 
-function editor({ value = "", placeholder = "", required = false, before, onSave, onCancel }) {
+/**
+ * The note editors on the page. One whose text is not what it opened with is a draft: words the
+ * reader typed and has not saved. The page never lets one go without asking (`settle`).
+ */
+const editors = new Set();
+
+function drafts() {
+	for (const draft of editors) if (!draft.box.isConnected) editors.delete(draft);
+	return [...editors].filter((draft) => draft.area.value.trim() !== draft.initial.trim());
+}
+
+/** `initial` is the saved text when `value` is not it (a note typed before the list was drawn again). */
+function editor({ value = "", initial = value, placeholder = "", required = false, before, onInput, onSave, onCancel }) {
 	const area = el("textarea", { placeholder, rows: "3", "aria-label": placeholder || "Note" });
 	area.value = value;
+	if (onInput) area.addEventListener("input", () => onInput(area.value));
 	const save = () => {
 		const text = area.value.trim();
 		if (required && !text) return area.focus();
@@ -276,11 +303,29 @@ function editor({ value = "", placeholder = "", required = false, before, onSave
 			el("button", { type: "button", class: "primary", text: "Save", onclick: save }),
 		),
 	);
+	editors.add({ box, area, initial, save, discard: onCancel });
 	return box;
 }
 
-/** Put the cursor in the editor that was just placed inside `container`. */
-const focusEditor = (container) => container.querySelector(".editor textarea")?.focus();
+/** Put the cursor in the editor that was just placed inside `container`, after what is typed there. */
+function focusEditor(container) {
+	const area = container.querySelector(".editor textarea");
+	if (!area) return;
+	area.focus();
+	area.setSelectionRange(area.value.length, area.value.length);
+}
+
+function stopEditing() {
+	state.editing = null;
+	state.typed = null;
+}
+
+/** Save the note being typed in a card, as Enter would, when it has changed: true when no such draft is left. */
+function commitNote() {
+	const inCard = (draft) => $("mark-list").contains(draft.box);
+	drafts().find(inCard)?.save();
+	return !drafts().some(inCard);
+}
 
 function card(mark, index) {
 	const kind = KINDS[mark.type];
@@ -289,47 +334,62 @@ function card(mark, index) {
 	const where = lines ? (lines[0] === lines[1] ? `L${lines[0]}` : `L${lines[0]}–${lines[1]}`) : "whole document";
 	const node = el(
 		"div",
-		{ class: `card tone-${mark.type}${index === state.active ? " active" : ""}${stale ? " stale" : ""}`, onclick: () => activate(index, { scroll: true }) },
+		{
+			class: `card tone-${mark.type}${index === state.active ? " active" : ""}${stale ? " stale" : ""}`,
+			onclick: () => {
+				activate(index, { scroll: true });
+				// On a narrow window the list covers the text it points at.
+				if (mark.range) closeDrawers();
+			},
+		},
 		el(
 			"div",
 			{ class: "card-head" },
 			el("span", { class: "chip", text: kind.label }),
 			el("span", { class: "where", text: where }),
-			el("button", {
-				type: "button",
-				class: "remove",
-				title: "Remove this annotation",
-				"aria-label": "Remove this annotation",
-				text: "×",
-				onclick: (event) => {
-					event.stopPropagation();
-					removeMark(index);
-				},
-			}),
+			// A finished session's cards are there to be read: nothing on them changes anything.
+			state.ended
+				? null
+				: el("button", {
+						type: "button",
+						class: "remove",
+						title: "Remove this annotation",
+						"aria-label": "Remove this annotation",
+						text: "×",
+						onclick: (event) => {
+							event.stopPropagation();
+							removeMark(index);
+						},
+					}),
 		),
 	);
 	if (mark.quote) node.append(el("p", { class: "quote", text: `“${mark.quote}”` }));
 	if (stale) node.append(el("p", { class: "stale-note", text: "This text is no longer where it was in the document." }));
-	if (state.editing === index) {
+	if (state.editing === mark) {
 		node.append(
 			editor({
-				value: mark.note,
+				value: state.typed ?? mark.note,
+				initial: mark.note,
 				placeholder: kind.ask ?? "A note (optional)",
 				required: Boolean(kind.ask),
+				onInput: (text) => {
+					state.typed = text;
+				},
 				onSave: (text) => {
 					mark.note = text;
-					state.editing = -1;
+					stopEditing();
 					renderMarks();
 					save();
 				},
 				onCancel: () => {
-					state.editing = -1;
+					stopEditing();
 					renderMarks();
 				},
 			}),
 		);
 	} else {
 		if (mark.note) node.append(el("p", { class: "note", text: mark.note }));
+		if (state.ended) return node;
 		node.append(
 			el("button", {
 				type: "button",
@@ -337,7 +397,10 @@ function card(mark, index) {
 				text: mark.note ? "Edit note" : "Add a note",
 				onclick: (event) => {
 					event.stopPropagation();
-					state.editing = index;
+					// A note being typed on another card is saved first: it is never dropped for this one.
+					if (!commitNote()) return;
+					state.editing = mark;
+					state.typed = null;
 					renderMarks();
 				},
 			}),
@@ -348,16 +411,19 @@ function card(mark, index) {
 
 function renderMarks() {
 	$("mark-list").replaceChildren(...state.marks.map(card));
-	if (state.editing >= 0) focusEditor($("mark-list"));
+	if (state.editing) focusEditor($("mark-list"));
 	$("marks-empty").hidden = state.marks.length > 0;
-	$("mark-count").hidden = state.marks.length === 0;
-	$("mark-count").textContent = String(state.marks.length);
+	// The same count on the panel's tab and on the button that opens the panel on a narrow window.
+	for (const id of ["mark-count", "note-count"]) {
+		$(id).hidden = state.marks.length === 0;
+		$(id).textContent = String(state.marks.length);
+	}
 }
 
+/** A note being typed in another card stays open with its text (`state.typed`): only its own mark's removal ends it. */
 function addMark(mark) {
 	state.marks.push(mark);
 	state.marks.sort((a, b) => place(a) - place(b));
-	state.editing = -1;
 	state.active = state.marks.indexOf(mark);
 	renderMarks();
 	paint();
@@ -365,21 +431,22 @@ function addMark(mark) {
 }
 
 function removeMark(index) {
-	state.marks.splice(index, 1);
+	const [gone] = state.marks.splice(index, 1);
+	if (state.editing === gone) stopEditing();
 	state.active = -1;
-	state.editing = -1;
 	renderMarks();
 	paint();
 	save();
 }
 
-const locked = () => Boolean(state.doc?.claimedBy);
+const locked = () => Boolean(state.doc?.claimedBy) || Boolean(state.ended);
 
 /*
  * Saving: the whole list goes to the server, which rewrites the document's block. The list names
  * the version of the annotations it was made from; when the file holds others by now (a second
  * tab, an agent that deleted an item) the server writes nothing and answers with what is there,
- * and this list is merged with that and sent again: what either side added stays.
+ * and this list is merged with that and sent again: what either side added stays. A save that
+ * fails leaves the marks on the page as they are (`state.unsaved`), for Retry to send again.
  */
 
 let saving = Promise.resolve();
@@ -414,14 +481,153 @@ function save() {
 			synced.set(path, { version: doc.version, annotations: doc.annotations });
 			setCount(path, doc.annotations.length);
 			// A newer save is on its way: its answer is the one to show.
-			if (turn === saves && path === state.path && state.editing < 0) showDoc(doc, false);
-			if (turn === saves) setStatus(merged ? "Saved · merged with another tab's" : "Saved in the document");
+			if (turn !== saves) return;
+			setUnsaved(false);
+			// A note still being typed keeps the page as it is: the next refresh picks the document up.
+			if (path === state.path && !state.editing && !drafts().length) showDoc(doc, false);
+			setStatus(merged ? "Saved · merged with another tab's" : "Saved in the document");
 		} catch (error) {
-			// Nothing was written: the marks stay on the page as the reader left them, to save again.
-			setStatus(error.data?.conflict ? `Not saved: ${error.message}. Your annotations are still here: change one to try again.` : error.message, true);
-			if (path === state.path && !error.data?.conflict) openDoc(path, { keepStatus: true }).catch(() => {});
+			if (turn !== saves) return;
+			// Nothing was written. The marks stay on the page as the reader left them — reading the
+			// document again here would take them away — and Retry sends them again.
+			setUnsaved(true);
+			setStatus(`Not saved: ${error.message.replace(/\.$/, "")}. Your annotations are still on this page: Retry sends them again.`, true);
 		}
 	});
+}
+
+function setUnsaved(on) {
+	state.unsaved = on;
+	$("retry").hidden = !on;
+}
+
+/* Leaving: another file, Done */
+
+let leaveAnswer = null;
+
+/** Ask what to do with the notes that are typed and not saved: resolves "save", "discard" or "stay". */
+function askLeave(count, leaving) {
+	const one = count === 1;
+	$("leave-title").textContent = one ? "A note is not saved yet" : `${count} notes are not saved yet`;
+	$("leave-text").textContent = `${leaving === "finish" ? "Finishing" : "Opening another file"} now would lose what you typed. Save ${one ? "it" : "them"}, discard ${one ? "it" : "them"}, or stay and go on writing.`;
+	$("leave").hidden = false;
+	$("leave-save").focus();
+	return new Promise((resolve) => {
+		leaveAnswer = (answer) => {
+			leaveAnswer = null;
+			$("leave").hidden = true;
+			resolve(answer);
+		};
+	});
+}
+
+/**
+ * Before the page lets go of what is on it — another file opened, Done pressed. A note that is
+ * typed and not saved is the reader's to decide on (save it, discard it, or stay), and a save
+ * that failed is sent once more. True when nothing unsaved is left; false keeps the page here.
+ */
+async function settle(leaving) {
+	if (leaveAnswer) return false; // the question is on screen already
+	let open = drafts();
+	if (open.length) {
+		const answer = await askLeave(open.length, leaving);
+		if (answer !== "stay") for (const draft of open) answer === "save" ? draft.save() : draft.discard();
+		// Staying, or a note that cannot be saved as it is (a comment with no words): back to it.
+		open = drafts();
+		if (open.length) {
+			open[0].area.focus();
+			return false;
+		}
+	}
+	await saving;
+	if (state.unsaved) {
+		save();
+		await saving;
+	}
+	return !state.unsaved;
+}
+
+const hashOf = (path) => `#/${path.split("/").map(encodeURIComponent).join("/")}`;
+
+/** Open a document on the reader's own action: first settle what is unsaved in this one. */
+async function go(path, options) {
+	if (!(await settle("leave"))) {
+		// The address may name the other file by now (the back button, a pasted link): it is put back.
+		if (state.path && location.hash !== hashOf(state.path)) history.replaceState(null, "", hashOf(state.path));
+		return;
+	}
+	await openDoc(path, options);
+	closeDrawers();
+}
+
+async function finish() {
+	if (state.ended) return showFinished();
+	if (!(await settle("finish"))) return;
+	let result;
+	try {
+		result = await api("POST", "/api/done", {});
+	} catch (error) {
+		// Not finished: the command is still waiting, or gone. "Done" on screen would be untrue.
+		return setStatus(`Not finished: ${error.message.replace(/\.$/, "")}. Nothing is lost: the annotations saved so far are in the documents.`, true);
+	}
+	state.ended = { annotations: result.annotations ?? 0, documents: result.documents ?? 0, text: result.text ?? "" };
+	// The server has stopped with the command: what is on the page stays to be read.
+	stopEditing();
+	getSelection().removeAllRanges();
+	hidePopover();
+	$("doc-note").replaceChildren();
+	$("add-note").disabled = true;
+	$("banner").hidden = false;
+	$("banner").textContent = ENDED;
+	$("done").title = "Show what was written";
+	setStatus("Finished");
+	renderMarks();
+	showFinished();
+}
+
+function showFinished() {
+	const { annotations, documents, text } = state.ended;
+	const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+	$("finished-text").textContent = annotations
+		? `${count(annotations, "annotation")} in ${count(documents, "document")}: saved in ${documents === 1 ? "the document" : "the documents"} and printed by the command.`
+		: "No annotations were written: the command has said so and exited.";
+	$("finished-copy").hidden = !text;
+	$("finished-copied").textContent = "";
+	$("finished").hidden = false;
+	(text ? $("finished-copy") : $("finished-back")).focus();
+}
+
+/** This page's marks as text, for when the server that formats them cannot be reached. */
+function pageText() {
+	const item = (mark) => {
+		const lines = shownLines(mark);
+		const where = lines ? (lines[0] === lines[1] ? `L${lines[0]}` : `L${lines[0]}-${lines[1]}`) : "whole document";
+		const head = `- ${KINDS[mark.type].label} · ${where}${mark.quote ? ` · "${mark.quote}"` : ""}`;
+		return mark.note ? `${head}\n  ${mark.note.replace(/\n/g, "\n  ")}` : head;
+	};
+	return [`Annotations of ${state.path}, not saved in the document yet`, "", ...state.marks.map(item)].join("\n");
+}
+
+/** Put `text` on the clipboard. The browser's own refusal names an API, not what to do. */
+async function copyText(text) {
+	try {
+		await navigator.clipboard.writeText(text);
+	} catch {
+		throw new Error("The browser did not let this page copy: click in the page and press Copy again.");
+	}
+}
+
+async function copyAnnotations() {
+	try {
+		const text = state.ended ? state.ended.text : (await api("GET", "/api/export")).text;
+		if (!text) return setStatus("No annotations to copy");
+		await copyText(text);
+		setStatus(state.ended ? "Copied what the command printed" : "Copied every file's annotations");
+	} catch (error) {
+		if (!error.offline || !state.marks.length) return report(error);
+		// The server is gone; the reader's words are not. This page's own marks, as text.
+		await copyText(pageText()).then(() => setStatus("Copied this page's annotations: the server cannot be reached", true), report);
+	}
 }
 
 /* The document */
@@ -444,8 +650,9 @@ function showDoc(doc, fresh) {
 	}
 	state.marks = doc.annotations.map(anchor).sort((a, b) => place(a) - place(b));
 	if (state.active >= state.marks.length) state.active = -1;
-	state.editing = -1;
+	stopEditing();
 	$("doc-path").textContent = doc.path;
+	$("doc-path").title = doc.path; // a narrow bar cuts a long path short
 	document.title = `${doc.path} · shiftwork annotate`;
 	$("banner").hidden = !doc.claimedBy;
 	$("banner").textContent = doc.claimedBy
@@ -456,13 +663,15 @@ function showDoc(doc, fresh) {
 	paint();
 }
 
-async function openDoc(path, { line, until, find, anchorId, keepStatus } = {}) {
+/** Show `path`. What is unsaved on the page is gone after this: a reader's own action goes through `go`. */
+async function openDoc(path, { line, until, find, anchorId } = {}) {
 	const doc = await api("GET", `/api/doc?path=${encodeURIComponent(path)}`);
 	state.path = path;
 	state.active = -1;
 	$("doc-note").replaceChildren();
-	if (!keepStatus) setStatus("");
-	const hash = `#/${path.split("/").map(encodeURIComponent).join("/")}`;
+	setUnsaved(false);
+	setStatus("");
+	const hash = hashOf(path);
 	if (location.hash !== hash) history.replaceState(null, "", hash);
 	if (find !== undefined) {
 		state.find.query = find;
@@ -483,7 +692,14 @@ function renderContents() {
 		...state.doc.headings.map((heading) =>
 			el(
 				"button",
-				{ type: "button", class: `heading level-${heading.level}`, onclick: () => document.getElementById(heading.id)?.scrollIntoView() },
+				{
+					type: "button",
+					class: `heading level-${heading.level}`,
+					onclick: () => {
+						closeDrawers(); // on a narrow window the contents cover the heading they point at
+						document.getElementById(heading.id)?.scrollIntoView();
+					},
+				},
 				el("span", { text: heading.text }),
 			),
 		),
@@ -535,7 +751,7 @@ function renderFiles() {
 		rows.push(
 			el(
 				"button",
-				{ type: "button", class: "file", title: file.path, "aria-current": file.path === state.path ? "true" : undefined, onclick: () => openDoc(file.path).catch(report) },
+				{ type: "button", class: "file", title: file.path, "aria-current": file.path === state.path ? "true" : undefined, onclick: () => go(file.path).catch(report) },
 				el("span", { text: file.path.slice(cut + 1) }),
 				...(file.annotations ? [el("span", { class: "badge", title: "Annotations in this file", text: String(file.annotations) })] : []),
 			),
@@ -587,7 +803,7 @@ const popoverEditing = () => $("pop-note").childElementCount > 0;
 
 function choose(type) {
 	if (!state.pending) return;
-	if (locked()) return setStatus("A runner is working this ticket: annotations cannot be saved now.", true);
+	if (locked()) return setStatus(state.ended ? ENDED : "A runner is working this ticket: annotations cannot be saved now.", true);
 	const { start, end } = state.pending;
 	const make = (note) => {
 		const mark = { type, lines: linesOf(start, end), quote: quoteOf(start, end), note, start, end, range: rangeOf(start, end) };
@@ -621,6 +837,7 @@ function findSelection() {
 	getSelection().removeAllRanges();
 	hidePopover();
 	showPane("search");
+	revealRight();
 	$("query").value = query;
 	search(query);
 }
@@ -638,7 +855,8 @@ function buildPopover() {
 }
 
 function onSelectionSettled(event) {
-	if (popover.contains(event.target) || popoverEditing()) return;
+	// A note being typed in the popover keeps it; a finished session has nothing to add.
+	if (popover.contains(event.target) || popoverEditing() || state.ended || leaveAnswer) return;
 	setTimeout(() => {
 		const offsets = selectionOffsets();
 		if (offsets) showPopover(offsets);
@@ -731,7 +949,7 @@ function renderResults(found, query) {
 		if (semantic?.state === "error") rows.push(el("p", { class: "hint", text: `Search by meaning failed: ${semantic.error}` }));
 		if (!hits.length) rows.push(el("p", { class: "hint", text: "Nothing close." }));
 		for (const hit of hits) {
-			const open = () => (hit.path === state.path ? goToLine(hit.line, hit.end) : openDoc(hit.path, { line: hit.line, until: hit.end }).catch(report));
+			const open = () => (hit.path === state.path ? showLine(hit.line, hit.end) : go(hit.path, { line: hit.line, until: hit.end }).catch(report));
 			rows.push(
 				el(
 					"button",
@@ -744,26 +962,76 @@ function renderResults(found, query) {
 		}
 	}
 	rows.push(el("div", { class: "group", text: `This file · ${here.length}` }));
-	for (const result of here) rows.push(row(result, () => goToLine(result.line)));
+	for (const result of here) rows.push(row(result, () => showLine(result.line)));
 	rows.push(el("div", { class: "group", text: `Other files · ${others.length}${truncated ? "+" : ""}` }));
 	let path = null;
 	for (const result of others) {
 		if (result.path !== path) {
 			path = result.path;
 			const target = path;
-			rows.push(el("button", { type: "button", class: "result-file", text: path, onclick: () => openDoc(target, { find: query, line: 1 }).catch(report) }));
+			rows.push(el("button", { type: "button", class: "result-file", text: path, onclick: () => go(target, { find: query, line: 1 }).catch(report) }));
 		}
-		rows.push(row(result, () => openDoc(result.path, { find: query, line: result.line }).catch(report)));
+		rows.push(row(result, () => go(result.path, { find: query, line: result.line }).catch(report)));
 	}
 	if (truncated) rows.push(el("p", { class: "hint", text: "More matches than shown: narrow the search." }));
 	$("results").replaceChildren(...rows);
+}
+
+/** A place in this file, picked from a list that may cover it on a narrow window. */
+function showLine(line, until) {
+	closeDrawers();
+	goToLine(line, until);
+}
+
+/*
+ * The side panels on a narrow window. Up to 860px the files and contents are a drawer over the
+ * document (`left-open` on the body), and the notes column can be closed (`right-closed`); up to
+ * 640px the notes are a drawer too (`right-open`), so the document has the whole width. The
+ * classes act only inside those widths (page.css): on a wide window both panels are just there.
+ */
+
+const single = matchMedia("(max-width: 640px)");
+
+function sideOpen(side) {
+	const body = document.body.classList;
+	if (side === "left") return body.contains("left-open");
+	return single.matches ? body.contains("right-open") : !body.contains("right-closed");
+}
+
+function syncSides() {
+	for (const side of ["left", "right"]) $(`show-${side}`).setAttribute("aria-expanded", String(sideOpen(side)));
+}
+
+function setSide(side, open, { focus = false } = {}) {
+	const body = document.body.classList;
+	if (side === "left") body.toggle("left-open", open);
+	else if (single.matches) body.toggle("right-open", open);
+	else body.toggle("right-closed", !open);
+	// One drawer at a time: each covers most of a narrow window.
+	if (open) body.remove(side === "left" ? "right-open" : "left-open");
+	syncSides();
+	if (focus) (open ? $(side).querySelector('[role="tab"][aria-selected="true"]') : $(`show-${side}`))?.focus();
+}
+
+/** Close the drawers that cover the document, so what was just picked in one is seen. */
+function closeDrawers() {
+	document.body.classList.remove("left-open", "right-open");
+	syncSides();
+}
+
+const drawerOpen = () => document.body.classList.contains("left-open") || (single.matches && document.body.classList.contains("right-open"));
+
+/** Bring the notes and search panel on screen for something that was just put in it. */
+function revealRight() {
+	if (!sideOpen("right")) setSide("right", true);
 }
 
 /* Panes, links, keys */
 
 function showPane(id) {
 	const pane = $(id);
-	for (const tab of pane.parentElement.querySelectorAll(".tabs button")) {
+	// The panel's tabs only: the row also holds the button that closes the panel on a narrow window.
+	for (const tab of pane.parentElement.querySelectorAll(".tabs [data-pane]")) {
 		const on = tab.dataset.pane === id;
 		tab.setAttribute("aria-selected", String(on));
 		$(tab.dataset.pane).hidden = !on;
@@ -778,7 +1046,7 @@ function followLink(event, link) {
 	const url = new URL(href, `http://repo/${state.path.split("/").map(encodeURIComponent).join("/")}`);
 	const path = decodeURIComponent(url.pathname.slice(1));
 	if (!/\.(?:md|markdown|mdx)$/i.test(path)) return setStatus(`${path} is not a markdown file`, true);
-	openDoc(path, { anchorId: decodeURIComponent(url.hash.slice(1)) || undefined }).catch(report);
+	go(path, { anchorId: decodeURIComponent(url.hash.slice(1)) || undefined }).catch(report);
 }
 
 function caretAt(x, y) {
@@ -808,9 +1076,15 @@ function onKey(event) {
 	if (event.metaKey || event.ctrlKey || event.altKey) return;
 	const typing = event.target.closest?.("input, textarea, select");
 	if (event.key === "Escape") {
-		if (!popover.hidden) {
+		if (leaveAnswer) {
+			leaveAnswer("stay");
+		} else if (!$("finished").hidden) {
+			$("finished").hidden = true;
+		} else if (!popover.hidden) {
 			getSelection().removeAllRanges();
 			hidePopover();
+		} else if (drawerOpen()) {
+			closeDrawers();
 		} else if (typing === $("query")) {
 			$("query").value = "";
 			search("");
@@ -818,10 +1092,12 @@ function onKey(event) {
 		}
 		return;
 	}
-	if (typing) return;
+	// A question on screen takes the keys: none of them reaches the page under it.
+	if (typing || leaveAnswer || !$("finished").hidden) return;
 	if (event.key === "/") {
 		event.preventDefault();
 		showPane("search");
+		revealRight();
 		$("query").focus();
 		$("query").select();
 		return;
@@ -870,7 +1146,8 @@ function addDocumentNote() {
 
 /** Pick up what changed on disk while the tab was away (an agent's edits, a shift's report). */
 async function refresh() {
-	if (!state.path || state.editing >= 0 || state.pending || $("doc-note").childElementCount) return;
+	// Never under the reader's hands: not while a note is open or typed, nor over marks that are not saved yet.
+	if (state.ended || !state.path || state.editing || state.pending || state.unsaved || drafts().length || $("doc-note").childElementCount) return;
 	try {
 		const doc = await api("GET", `/api/doc?path=${encodeURIComponent(state.path)}`);
 		if (doc.hash !== state.doc.hash || doc.claimedBy !== state.doc.claimedBy) showDoc(doc, false);
@@ -897,7 +1174,7 @@ const lineFromHash = () => Number(new URLSearchParams(location.hash.split("?")[1
 
 async function start() {
 	buildPopover();
-	for (const tab of document.querySelectorAll(".tabs button")) tab.addEventListener("click", () => showPane(tab.dataset.pane));
+	for (const tab of document.querySelectorAll(".tabs [data-pane]")) tab.addEventListener("click", () => showPane(tab.dataset.pane));
 	$("file-filter").addEventListener("input", renderFiles);
 	$("only-annotated").addEventListener("change", renderFiles);
 	$("query").addEventListener("input", () => search($("query").value, { wait: 200 }));
@@ -907,23 +1184,31 @@ async function start() {
 	$("find-prev").addEventListener("click", () => goToHit(state.find.current - 1));
 	$("find-next").addEventListener("click", () => goToHit(state.find.current + 1));
 	$("add-note").addEventListener("click", addDocumentNote);
-	$("copy").addEventListener("click", async () => {
-		try {
-			const { text } = await api("GET", "/api/export");
-			if (!text) return setStatus("No annotations to copy");
-			await navigator.clipboard.writeText(text);
-			setStatus("Copied every file's annotations");
-		} catch (error) {
-			report(error);
-		}
+	$("copy").addEventListener("click", copyAnnotations);
+	$("retry").addEventListener("click", () => {
+		if (state.path && state.doc) save();
 	});
-	$("done").addEventListener("click", async () => {
-		await saving;
-		await api("POST", "/api/done", {}).catch(() => {});
-		$("finished").hidden = false;
-	});
+	$("done").addEventListener("click", () => finish().catch(report));
 	$("finished-back").addEventListener("click", () => {
 		$("finished").hidden = true;
+	});
+	$("finished-copy").addEventListener("click", () => {
+		copyText(state.ended.text).then(
+			() => ($("finished-copied").textContent = "Copied."),
+			() => ($("finished-copied").textContent = "Could not copy here: the command printed the same text in its terminal."),
+		);
+	});
+	for (const answer of ["save", "discard", "stay"]) $(`leave-${answer}`).addEventListener("click", () => leaveAnswer?.(answer));
+	for (const side of ["left", "right"]) $(`show-${side}`).addEventListener("click", () => setSide(side, !sideOpen(side), { focus: true }));
+	for (const button of document.querySelectorAll(".close-side")) button.addEventListener("click", () => setSide(button.dataset.side, false, { focus: true }));
+	$("scrim").addEventListener("click", closeDrawers);
+	single.addEventListener("change", syncSides);
+	syncSides();
+	// Closing or reloading the tab is leaving too: the browser asks while something is unsaved.
+	addEventListener("beforeunload", (event) => {
+		if (state.ended || (!state.unsaved && !drafts().length)) return;
+		event.preventDefault();
+		event.returnValue = "";
 	});
 	article.addEventListener("click", onDocClick);
 	document.addEventListener("mouseup", onSelectionSettled);
@@ -937,7 +1222,7 @@ async function start() {
 	addEventListener("hashchange", () => {
 		const path = pathFromHash();
 		const line = lineFromHash();
-		if (path && (path !== state.path || line)) openDoc(path, { line }).catch(report);
+		if (path && (path !== state.path || line)) go(path, { line }).catch(report);
 	});
 
 	await loadFiles();

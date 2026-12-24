@@ -65,10 +65,24 @@ async function removeStale(path, token) {
 	}
 	try {
 		const again = await readLock(path);
-		if (!again.missing && again.owner?.token === token) await unlink(path).catch(() => {});
+		if (!again.missing && again.owner?.token === token) await unlinkStale(path);
 		return true;
 	} finally {
 		await unlink(guard).catch(() => {});
+	}
+}
+
+/**
+ * Unlink the stale lock. Gone already is what was wanted. One that cannot be removed (a directory
+ * in its place, a file this user may not delete) can never be taken: waiting on it would never end,
+ * so the caller gets an error that names the path.
+ */
+async function unlinkStale(path) {
+	try {
+		await unlink(path);
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw new Error(`cannot take the lock ${path}: it is stale and cannot be removed (${error.code ?? error.message}); remove it by hand`);
 	}
 }
 

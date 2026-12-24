@@ -57,7 +57,7 @@ A path a ticket's shifts may not change, so its verify gate measures what it mea
 _Avoid_: protected file, locked path
 
 **Research rollback**:
-An implementation shift ending with `<shiftwork:needs-research reason="…"/>`: the runner files a research ticket in the feature and blocks the ticket on it, once per ticket, with no human in between.
+An implementation shift ending with `<shiftwork:needs-research reason="…"/>`: the runner files a research ticket in the feature and blocks the ticket on it, once per ticket, with no human in between. A research ticket's own marker files nothing: it is needs-info.
 _Avoid_: research request, escalation
 
 **Focus**:
@@ -111,7 +111,7 @@ A branch that no longer lands because a parallel ticket landed first: it is reba
 _Avoid_: merge clash, collision
 
 **Review shift**:
-One shift in a fresh context on its own tier, judging a ticket's change and ending with a verdict: accept, reopen or follow-up. By default it runs on the unlanded branch, in the ticket's worktree, before anything lands; `review.when: "after-land"` moves it after the landing. It judges and changes nothing: before a landing only the commit it was given lands, and only when the verify gate passes on that commit after the verdict.
+One shift in a fresh context on its own tier, judging a ticket's change and ending with a verdict: accept, reopen or follow-up. A follow-up files one new ticket, and the review of that ticket files none. By default it runs on the unlanded branch, in the ticket's worktree, before anything lands; `review.when: "after-land"` moves it after the landing. It judges and changes nothing: before a landing only the commit it was given lands, and only when the verify gate passes on that commit after the verdict.
 _Avoid_: code review, QA pass, checker
 
 **Advisor**:

@@ -23,12 +23,15 @@ const HELP = `shiftwork ${VERSION} — autonomous agents working in shifts
 
 Usage:
   shiftwork init [--model <provider/id>] [--ollama] [--force]
-                                Create .shiftwork/shiftwork.json, the worker prompt and pi settings
+                                Create .shiftwork/shiftwork.json, the worker prompt and pi settings,
+                                then print the next steps (the first ticket's file among them)
                                 --ollama: also discover local Ollama models (OLLAMA_HOST),
                                 add an ollama provider to ~/.pi/agent/models.json and a
                                 local tier to .shiftwork/shiftwork.json
   shiftwork status [dir] [--dir <path>]
-                                List tickets and the frontier of ready ones
+                                The queue in one line, then the frontier of ready tickets and
+                                every ticket; "(no Verify)" marks an open ticket that a human
+                                will have to check
   shiftwork feature pause <feature> [--dir <path>]
                                 Freeze a feature: "paused" in its spec's Status line (added
                                 under the title when the spec has none; the tickets untouched),
@@ -38,9 +41,11 @@ Usage:
   shiftwork run [options]       Work the frontier until nothing is left
   shiftwork tui [--once] [--dir <path>]
                                 Full-screen dashboard: Queue, Agents, Cooldowns, Log, Resolved,
-                                GitHub, Files (1–7, tab); n runs the selected ticket, r runs,
-                                s stops, d dry-runs, p pauses a feature, a annotates the ticket
-                                or spec under the cursor in the browser, / searches, g
+                                GitHub, Files (1–7, tab); n runs the selected ticket, r runs
+                                the queue (it shows what would start and asks for r again),
+                                s stops a live runner, x removes a STOP file, d opens the
+                                dry-run plan, p pauses a feature, a annotates the ticket or
+                                spec under the cursor in the browser, / searches, g
                                 dark-factory; Files lists the markdown files to open there
   shiftwork annotate [<file.md> | <dir>] [--list | --search "<query>"] [--no-open] [--port <n>] [--dir <path>]
                                 Read a markdown file (a spec, a ticket, a doc) in the browser
@@ -48,7 +53,8 @@ Usage:
                                 verify, unclear or replace; f finds the selection in this file
                                 and the others. The annotations are saved in the document, in
                                 a block at its end, and printed when Done is pressed (Ctrl-C
-                                does the same); --list prints the ones already in the files;
+                                does the same); Done asks first about a note that is typed
+                                and not saved; --list prints the ones already in the files;
                                 --search prints the places in the files that answer a query,
                                 the best first, a mistyped word forgiven (and by meaning with
                                 an embedding model: shiftwork annotate --help)
@@ -113,7 +119,10 @@ Run options:
   --ticket <feature>/<NN>
                         Work exactly that ticket (implies --once; refused with the reason
                         when it is not on the frontier; not with --feature or --parallel)
-  --dry-run              Print the route of each frontier ticket; spend nothing
+  --dry-run              Print the route of each frontier ticket; spend nothing. With
+                        --ticket or --feature: only that ticket (its title, model,
+                        budget and Verify) or feature, refused like the run would be;
+                        "verify=manual" marks a ticket with no Verify line
   --feature <slug>       Only tickets of this feature
   --model <provider/id>  Default model (else "model" in .shiftwork/shiftwork.json)
   --thinking <level>     Default thinking level (default: medium)
@@ -137,14 +146,44 @@ Run options:
                         .shiftwork/shiftwork.json: no advisor calls and no ### Advice
                         blocks, whatever tickets' **Advisor:** lines say
   --dir <path>           Repo root (default: current directory)
-  -h, --help             Show this help
+  -h, --help             Show this help (after a command: that command's own, exit 0)
 
 Exit codes: 0 all resolved or nothing to do · 2 some tickets need info or a review reopened one · 3 stopped · 1 error`;
 
 const [command = "help", ...rest] = process.argv.slice(2);
 
+/** Commands whose `--help` is their own part of HELP; the others print a help of their own. */
+const HELP_FROM_USAGE = new Set(["status", "init", "feature", "tickets", "run", "github", "graph", "skills", "reflect", "migrate"]);
+
+/** Whether the arguments ask for help: `-h` or `--help` before any `--`. */
+function asksHelp(args) {
+	const end = args.indexOf("--");
+	return (end < 0 ? args : args.slice(0, end)).some((arg) => arg === "-h" || arg === "--help");
+}
+
+/**
+ * One command's help, cut from HELP so the two never disagree: its usage lines with what they
+ * say, and for `run` its options and exit codes.
+ */
+function commandHelp(name) {
+	const [usage, options = ""] = HELP.split("\n\nRun options:\n");
+	const blocks = [];
+	for (const line of usage.split("\n").slice(3)) {
+		if (line.startsWith("  shiftwork ")) blocks.push([line]);
+		else blocks.at(-1)?.push(line);
+	}
+	const own = blocks.filter((block) => new RegExp(`^  shiftwork ${name}(?: |$)`).test(block[0])).map((block) => block.join("\n"));
+	const lines = [`shiftwork ${name}`, "", "Usage:", ...own];
+	if (name === "run") lines.push("", "Run options:", options);
+	else lines.push("", "  -h, --help             Show this help", "", '"shiftwork --help" lists every command.');
+	return lines.join("\n");
+}
+
 try {
-	switch (command) {
+	switch (HELP_FROM_USAGE.has(command) && asksHelp(rest) ? "command-help" : command) {
+		case "command-help":
+			console.log(commandHelp(command));
+			break;
 		case "status":
 			await status(rest);
 			break;
@@ -248,18 +287,30 @@ async function status(argv) {
 	const keyOf = (t) => `${t.feature}/${t.number}`;
 	const ready = new Set(frontier.map(keyOf));
 	const claims = await tracker.activeClaims();
+	const { firstTicketLines, formatStatusSummary, needsManualCheck, NO_VERIFY_HINT, NO_VERIFY_MARK, queueSummary } = await import("../src/queue-summary.js");
+	const openspec = (await detectTracker(dir, config)) === "openspec";
 
 	if (tickets.length === 0) {
-		console.log(`No tickets found in ${(await detectTracker(dir, config)) === "openspec" ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md"}`);
+		console.log(`No tickets found in ${openspec ? "openspec/changes/<change>/tasks.md" : ".scratch/<feature>/issues/*.md"}`);
+		if (!openspec) {
+			console.log("\nWrite the first one to .scratch/<feature>/issues/01-<slug>.md:\n");
+			for (const line of firstTicketLines("    ")) console.log(line);
+			console.log('\nThen "shiftwork run --dry-run" shows the route it would take.');
+		}
 	} else {
+		// The whole queue in one line, before a list that can run to hundreds of lines.
+		console.log(`${formatStatusSummary(queueSummary({ tickets, frontier, claims }))}\n`);
+		// A ready ticket with no verify gate: said here, before a shift is paid for.
+		const manual = (t) => (t.status === "ready-for-agent" || t.status === "claimed") && needsManualCheck(t);
 		for (const t of tickets) {
 			const mark = ready.has(keyOf(t)) ? "→" : " ";
 			const claim = claims.find((c) => keyOf(c.ticket) === keyOf(t));
 			const claimInfo = claim ? `  pid ${claim.pid}  age ${formatAge(Date.now() - new Date(claim.at).getTime())}` : "";
 			const blocked = t.blockedBy.length ? `  blocked by ${t.blockedBy.join(", ")}` : "";
-			console.log(`${mark} ${t.feature}/${t.number}  [${t.status ?? "?"}]  ${t.title ?? ""}${claimInfo}${blocked}`);
+			console.log(`${mark} ${t.feature}/${t.number}  [${t.status ?? "?"}]  ${t.title ?? ""}${claimInfo}${blocked}${manual(t) ? `  (${NO_VERIFY_MARK})` : ""}`);
 		}
 		console.log(`\n${ready.size} ready of ${tickets.length} tickets (→ = frontier)`);
+		if (tickets.some(manual)) console.log(`(${NO_VERIFY_MARK}): ${NO_VERIFY_HINT}`);
 		const paused = new Set(tickets.filter((t) => t.featurePaused).map((t) => t.feature));
 		const features = [...new Set(tickets.map((t) => t.feature))].sort();
 		for (const feature of features) {
@@ -291,6 +342,9 @@ async function status(argv) {
 		}
 	}
 
+	// A STOP file ends a run at its first check: said here, where "why does nothing start" is asked.
+	if (existsSync(join(dir, "STOP"))) console.log("\nSTOP file in the repo root: a run stops at once while it is there (delete STOP to run)");
+
 	const cooldowns = (await openCooldowns(dir).active()).sort((a, b) => new Date(a.until) - new Date(b.until));
 	if (cooldowns.length === 0) {
 		console.log("Cooldowns: none");
@@ -319,13 +373,8 @@ async function tickets(argv) {
 			min: { type: "string" },
 			except: { type: "string", multiple: true },
 			dir: { type: "string" },
-			help: { type: "boolean", short: "h" },
 		},
 	});
-	if (values.help) {
-		console.log(HELP);
-		return 0;
-	}
 	const feature = positionals[0];
 	if (!feature) throw new Error("usage: shiftwork tickets check <feature> [--min <n>] [--except NN] [--dir <path>]");
 	const min = values.min === undefined ? 1 : Number(values.min);
@@ -362,12 +411,8 @@ async function feature(argv) {
 	const { positionals, values } = parseArgs({
 		args: rest,
 		allowPositionals: true,
-		options: { dir: { type: "string" }, help: { type: "boolean", short: "h" } },
+		options: { dir: { type: "string" } },
 	});
-	if (values.help) {
-		console.log(HELP);
-		return 0;
-	}
 	const name = positionals[0];
 	if (!name) throw new Error(`usage: shiftwork feature ${subcommand} <feature> [--dir <path>]`);
 	const root = values.dir ?? process.cwd();
@@ -402,13 +447,8 @@ async function github(argv) {
 		options: {
 			create: { type: "boolean" },
 			dir: { type: "string" },
-			help: { type: "boolean", short: "h" },
 		},
 	});
-	if (values.help) {
-		console.log(HELP);
-		return 0;
-	}
 	const root = values.dir ?? process.cwd();
 	const config = await loadConfig(root, process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
 	const { githubLabelsCommand } = await import("../src/github-labels.js");
@@ -478,13 +518,8 @@ async function run(argv) {
 			"no-focus": { type: "boolean" },
 			"no-advisor": { type: "boolean" },
 			dir: { type: "string" },
-			help: { type: "boolean", short: "h" },
 		},
 	});
-	if (values.help) {
-		console.log(HELP);
-		return 0;
-	}
 	// --dark-factory watches every issue's feature itself: it cannot work one
 	// chosen ticket, one feature, several at once, or only print the route.
 	if (values["dark-factory"]) {
@@ -519,7 +554,8 @@ async function run(argv) {
 	if (values["dry-run"]) {
 		const { collectDryRunLines } = await import("../src/dry-run.js");
 		const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-		for (const line of await collectDryRunLines(root, { feature: values.feature, config, agentDir, worktrees })) console.log(line);
+		// The plan checks its target as the run does: a ticket the run would refuse is refused here, with the same reason and exit code.
+		for (const line of await collectDryRunLines(root, { feature: values.feature, ticket: values.ticket, config, agentDir, worktrees })) console.log(line);
 		return 0;
 	}
 
@@ -548,13 +584,14 @@ async function run(argv) {
 
 	// A signal stops like a STOP file; a second one aborts the shifts, so no agent outlives the runner.
 	const signalStop = installSignalStop({ root, abortShifts: () => backend.abortAll(), killVerify: killRunningVerify });
+	const tracker = await openRepoTracker(root, config);
 	let summary;
 	try {
 		// One config for either mode: the object runConfig built, this run's flags applied.
 		const started = await startRun(values, {
 			config,
 			root,
-			tracker: await openRepoTracker(root, config),
+			tracker,
 			backend,
 			verify: createVerify(config),
 			contextGate: renderContextGate,
@@ -573,12 +610,17 @@ async function run(argv) {
 	for (const t of summary.resolved) {
 		console.log(`✔ ${t.feature}/${t.number} resolved: ${t.reason}`);
 		if (t.review?.followUp?.created) console.log(`  ↳ follow-up ${t.review.followUp.feature}/${t.review.followUp.number}: ${t.review.followUp.title}`);
+		else if (t.review?.followUp?.chained) console.log(`  ↳ follow-up not filed (a follow-up files none of its own): ${t.review.followUp.title}`);
 	}
 	for (const t of summary.reopened ?? []) console.log(`✖ ${t.feature}/${t.number} reopened by review: ${t.reason}`);
 	for (const t of summary.needsInfo) console.log(`✖ ${t.feature}/${t.number} needs-info: ${t.reason}`);
 	if (summary.stoppedReason) console.log(`⚠ Stopped: ${summary.stoppedReason}`);
 	if (!summary.resolved.length && !summary.needsInfo.length && !(summary.reopened ?? []).length && !summary.stoppedReason) {
 		console.log("Nothing to do: the frontier is empty.");
+		// Why, and what would fill it: no tickets, a blocker, a question for a person or a finished queue.
+		const { emptyFrontierLines } = await import("../src/queue-summary.js");
+		const frame = { tickets: await tracker.list(), frontier: [], claims: await tracker.activeClaims() };
+		for (const line of emptyFrontierLines(frame, { feature: values.feature, tracker: await detectTracker(root, config) })) console.log(line);
 	}
 	return summary.exitCode;
 }

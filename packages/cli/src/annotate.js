@@ -15,7 +15,10 @@ Usage:
                                 Serve the repo's markdown files to a page on 127.0.0.1 and open
                                 it on the file (a directory opens its spec.md, else its first
                                 markdown file). Select text to annotate it. Runs until Done is
-                                pressed in the page, or Ctrl-C here, then prints the annotations
+                                pressed in the page, or Ctrl-C here, then prints the annotations.
+                                Done first asks about a note that is typed and not saved (Save,
+                                Discard or Stay), as opening another file does; the page then
+                                says how many annotations were written and can copy them
   shiftwork annotate --list [<file.md> | <dir>] [--dir <path>]
                                 Print the annotations already in the files and exit
   shiftwork annotate --search "<query>" [<file.md> | <dir>] [--limit <n>] [--json] [--dir <path>]
@@ -41,7 +44,9 @@ names the variable holding its key), or SHIFTWORK_EMBEDDINGS_URL and SHIFTWORK_E
 The text of the markdown files is then sent to that server. Without it the search is by words.
 
 The page: c comment · q question · d delete · v verify · u unclear · r replace · f find the
-selection in this file and the others · / search · esc close.`;
+selection in this file and the others · / search · esc close. A save that fails keeps the
+annotations on the page with a Retry button. In a narrow window the Files button opens the
+files and contents and the Notes button the annotations and search.`;
 
 const posix = (path) => path.split(sep).join("/");
 const inside = (root, path) => path === root || path.startsWith(root + sep);
@@ -132,7 +137,13 @@ export async function annotate(argv, options = {}) {
 	const done = new Promise((resolveDone) => {
 		finish = resolveDone;
 	});
-	const server = await startAnnotateServer({ root, port, onDone: finish, onSave: (path) => touched.add(path), embeddings });
+	/** What the command prints at its end: the annotations of the file it opened on and of every file saved to. */
+	const printed = async () => {
+		const documents = [];
+		for (const path of [...touched].sort()) documents.push({ path, annotations: await readAnnotations(root, path).catch(() => []) });
+		return documents;
+	};
+	const server = await startAnnotateServer({ root, port, onDone: finish, printed, onSave: (path) => touched.add(path), embeddings });
 	const url = server.docUrl(start);
 	err(`shiftwork annotate: ${url}`);
 	err("Select text in the page to annotate it. Press Done there, or Ctrl-C here, to finish.");
@@ -147,10 +158,6 @@ export async function annotate(argv, options = {}) {
 		await server.close();
 	}
 
-	const documents = [];
-	for (const path of [...touched].sort()) {
-		documents.push({ path, annotations: await readAnnotations(root, path).catch(() => []) });
-	}
-	out(formatForAgent(documents) || "No annotations.");
+	out(formatForAgent(await printed()) || "No annotations.");
 	return 0;
 }

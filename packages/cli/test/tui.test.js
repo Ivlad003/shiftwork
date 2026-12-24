@@ -31,6 +31,8 @@ const ticket = (feature, number, title, status = "ready-for-agent") => ({
 	title,
 	status,
 	blockedBy: [],
+	// A verify gate, as a ticket a runner can resolve has: one without is marked `(no Verify)`.
+	verify: ["npm test"],
 	path: `/x/.scratch/${feature}/issues/${number}-slug.md`,
 });
 
@@ -158,9 +160,217 @@ test("dashboard: an empty state renders without crashing", () => {
 	assert.match(frame, /Log: no current shift log/);
 });
 
-test("dashboard: the header lists the control keys", () => {
-	const frame = renderDashboard({ now }).join("\n");
-	assert.match(frame, /r run · s stop · d dry-run · f filter · g dark-factory · q quits/);
+test("dashboard: the last line lists the keys as they work now — r says what it would run, s and x replace it", () => {
+	const last = (state, size) => renderDashboard(state, size).at(-1);
+	assert.equal(last({ now }), "r run the queue (0 ready) · d dry-run · f filter · g dark-factory · q quits");
+
+	const tickets = [ticket("a", "01", "One"), ticket("b", "01", "Two"), ticket("b", "02", "Three")];
+	const state = { ...base, tickets, frontier: tickets };
+	const sized = { width: 80, height: 12 };
+	assert.equal(last(state, sized), "r run the queue (3 ready) · d dry-run · f filter · g dark-factory · q quits");
+	// A filter narrows what r would run, and the line says so.
+	assert.equal(last({ ...state, featureFilter: "b" }, sized), "r run feature b (2 ready) · d dry-run · f filter · g dark-factory · q quits");
+	// A long feature name gives up the word "feature" before the line loses its end.
+	const long = "github-watch";
+	const wide = last({ ...state, tickets: [ticket(long, "01", "One")], frontier: [ticket(long, "01", "One")], featureFilter: long }, sized);
+	assert.equal(wide, `r run ${long} (1 ready) · d dry-run · f filter · g dark-factory · q quits`);
+	assert.ok(wide.length <= 80);
+
+	// A live runner: r and g would be refused, s is the key that does something.
+	const live = { ...state, run: { pid: 42, live: true, running: true, workers: [] } };
+	assert.equal(last(live, sized), "s stop the runner (pid 42) · d dry-run · f filter · q quits");
+	// A STOP file: nothing can start until x removes it.
+	assert.equal(last({ ...state, stopFile: true }, sized), "x remove STOP · d dry-run · f filter · q quits");
+	assert.equal(last({ ...live, stopFile: true }, sized), "d dry-run · f filter · q quits");
+	// r's question: the line is its two answers.
+	assert.equal(last({ ...state, confirm: { type: "run-queue", feature: null } }, sized), "r start the run · esc cancel");
+});
+
+test("dashboard: a STOP file has its own line under the header for as long as it is there", () => {
+	const tickets = [ticket("f", "01", "First")];
+	const state = { ...base, tickets, frontier: tickets, stopFile: true };
+	const lines = renderDashboard(state, { width: 80, height: 12 });
+	assert.equal(lines[1], "! STOP file in the repo root: no run can start · x removes it");
+	assert.equal(lines[2], ""); // then the blank and the body, as without it
+
+	// With a notice the line stays: the next key replaces the notice, never the reason nothing starts.
+	const noticed = renderDashboard({ ...state, notice: "filter: all features" }, { width: 80, height: 12 });
+	assert.deepEqual(noticed.slice(1, 3), ["! STOP file in the repo root: no run can start · x removes it", "» filter: all features"]);
+
+	// While a runner is live the file is doing its work.
+	const stopping = renderDashboard({ ...state, run: { pid: 42, live: true, workers: [] } }, { width: 80, height: 12 });
+	assert.equal(stopping[1], "! STOP file written: runner pid 42 hands off and stops");
+
+	// In colour it is yellow, like a notice; the plain frame carries it too.
+	const colored = renderDashboard(state, { width: 80, height: 12, color: true });
+	assert.equal(colored[1], "\x1b[33m! STOP file in the repo root: no run can start · x removes it\x1b[39m");
+	assert.equal(renderDashboard(state)[1], "! STOP file in the repo root: no run can start · x removes it");
+	assert.doesNotMatch(renderDashboard({ ...state, stopFile: false }).join("\n"), /STOP/);
+});
+
+test("dashboard: a notice the width would cut wraps onto a second line, both yellow", () => {
+	const notice = "press r again to run the whole queue (esc cancels): 2 ready, docs/01 first, 1 waits behind";
+	const state = { ...base, tickets: [ticket("f", "01", "First")], frontier: [ticket("f", "01", "First")], notice };
+	const lines = renderDashboard(state, { width: 80, height: 12 });
+	assert.deepEqual(lines.slice(1, 4), ["» press r again to run the whole queue (esc cancels): 2 ready, docs/01 first, 1", "  waits behind", ""]);
+	for (const line of lines) assert.ok(line.length <= 80, line);
+
+	const colored = renderDashboard(state, { width: 80, height: 12, color: true });
+	assert.match(colored[1], /^\x1b\[33m» press r again/);
+	assert.equal(colored[2], "\x1b[33m  waits behind\x1b[39m");
+
+	// Wide enough, or with no width (the plain frame), it is one line as before.
+	assert.equal(renderDashboard(state, { width: 120, height: 12 })[1], `» ${notice}`);
+	assert.equal(renderDashboard(state)[1], `» ${notice}`);
+	// The list's hit rows moved down with it.
+	const layout = dashboardLayout({ ...state, tab: "queue" }, { width: 80, height: 12 });
+	assert.deepEqual(layout.rows.map((row) => row.y), [5, 6]); // header, 2 notice lines, blank, the Queue's head line
+});
+
+test("dashboard: the header keeps every tab number at any width — the date, the name and then the words go first", () => {
+	const state = { ...base, tickets: [ticket("f", "01", "First")], frontier: [ticket("f", "01", "First")] };
+	const header = (width, extra = {}) => renderDashboard({ ...state, ...extra }, { width, height: 10 })[0];
+	const tabs = "[1 Queue]  2 Agents  3 Cooldowns  4 Log  5 Resolved  6 GitHub  7 Files";
+	assert.match(header(120), new RegExp(`^shiftwork tui \\S+ · 2026-10-01 12:00:00 · ${tabs.replace(/[[\]]/g, "\\$&")}$`));
+	assert.match(header(100), new RegExp(`^shiftwork \\S+ · 12:00:00 · ${tabs.replace(/[[\]]/g, "\\$&")}$`));
+	assert.equal(header(81), `12:00:00 · ${tabs}`);
+	assert.equal(header(80), `12:00 · ${tabs}`); // the report's 80 columns: all seven tabs, whole
+	assert.equal(header(70), "12:00 · [1 Queue]  2 Agents  3 Cool  4 Log  5 Done  6 GH  7 Files");
+	assert.equal(header(40), "12:00 · [1 Queue]  2  3  4  5  6  7");
+	assert.equal(header(40, { tab: "resolved" }), "12:00 · 1  2  3  4  [5 Resolved]  6  7");
+	// What follows the tabs counts too: a filter that does not fit the full words takes the short ones.
+	assert.equal(header(80, { featureFilter: "pay" }), "12:00 · [1 Queue]  2 Agents  3 Cool  4 Log  5 Done  6 GH  7 Files · filter: pay");
+
+	// Every shape's spans point at its own labels, so a click still lands on the tab.
+	for (const width of [120, 100, 81, 80, 70, 40]) {
+		const layout = dashboardLayout(state, { width, height: 10 });
+		assert.equal(layout.tabs.length, 7, `width ${width}`);
+		for (const [i, span] of layout.tabs.entries()) {
+			assert.match(layout.lines[0].slice(span.x0, span.x1), new RegExp(`^\\[?${i + 1}( \\w+)?\\]?$`), `width ${width}, tab ${i + 1}`);
+		}
+	}
+	// In colour the open tab is bold in a short shape too.
+	assert.match(renderDashboard({ ...state, tab: "cooldowns" }, { width: 70, height: 10, color: true })[0], /\x1b\[1m\[3 Cool\]\x1b\[22m/);
+});
+
+test("dashboard: the Queue tab opens with the queue in numbers, the filtered feature's under a filter", () => {
+	const tickets = [
+		ticket("f", "01", "Done", "resolved"),
+		ticket("f", "02", "Next"),
+		{ ...ticket("f", "03", "Wait"), blockedBy: ["02"] },
+		ticket("f", "04", "Ask", "needs-info"),
+		ticket("g", "01", "Other"),
+		ticket("shipped", "01", "Old", "resolved"),
+	];
+	const state = { ...base, tickets, frontier: [tickets[1], tickets[4]], tab: "queue" };
+	const lines = renderDashboard(state, { width: 80, height: 16 });
+	assert.equal(lines[2], "Queue: 2/6 done · 2 next · 1 waits · 1 needs you"); // the Resolved tab's feature counts as done
+	assert.match(lines[3], /^> ▾ f 1\/4 done/); // the rows follow, the cursor on the first
+	assert.equal(renderDashboard({ ...state, featureFilter: "f" }, { width: 80, height: 16 })[2], "Queue · feature f: 1/4 done · 1 next · 1 waits · 1 needs you");
+
+	// The cursor row is still reverse video, one line lower than the list's first line.
+	const colored = renderDashboard({ ...state, cursor: { queue: 1 } }, { width: 80, height: 16, color: true });
+	assert.match(colored[4], /^\x1b\[7m/);
+	// One line of room is the cursor row's, not the summary's.
+	const tiny = renderDashboard(state, { width: 80, height: 4 });
+	assert.match(tiny[1], /^> ▾ f /);
+});
+
+test("dashboard: an empty Queue says why — no tickets yet, all done, or nothing matches", () => {
+	const none = renderDashboard({ ...base, tab: "queue", tracker: "scratch" }, { width: 80, height: 20 });
+	assert.equal(none[2], "Tickets: none (.scratch/<feature>/issues/*.md)");
+	assert.equal(none[3], "  Write the first one to .scratch/<feature>/issues/01-<slug>.md:");
+	assert.ok(none.includes("      **Status:** ready-for-agent"), none.join("\n"));
+	assert.ok(none.includes("      **Verify:** `<a command that passes when the work is done, e.g. npm test>`"), none.join("\n"));
+	assert.ok(none.includes("  It shows up here within a second: d plans its route, n runs it."), none.join("\n"));
+	for (const line of none) assert.ok(line.length <= 80, line); // the example is read whole at 80 columns
+	const openspec = renderDashboard({ ...base, tab: "queue", tracker: "openspec" }, { width: 80, height: 20 });
+	assert.equal(openspec[2], "Tickets: none (openspec/changes/<change>/tasks.md)");
+	assert.match(openspec[3], /An unchecked "- \[ \] 1\.1 <task>" line in a change's tasks\.md is a ticket/);
+	// The plain frame says what to do with the first ticket from a shell.
+	assert.match(renderDashboard({ ...base }).join("\n"), /Tickets: none \(\.scratch[^\n]*\n {2}Write the first one[\s\S]*Then "shiftwork run --dry-run" shows the route it would take\./);
+
+	// Every feature resolved: the work is on the Resolved tab, which is not "no tickets".
+	const done = [ticket("shipped", "01", "Old", "resolved"), ticket("shipped", "02", "Older", "resolved")];
+	const finished = renderDashboard({ ...base, tickets: done, tab: "queue" }, { width: 80, height: 12 });
+	assert.equal(finished[2], "Queue: all done · 2 tickets resolved · press 5 for the Resolved tab");
+	assert.doesNotMatch(finished.join("\n"), /Tickets: none/);
+
+	// A kept search that matches nothing.
+	const open = [ticket("f", "01", "First")];
+	const searched = renderDashboard({ ...base, tickets: open, frontier: open, tab: "queue", search: { scope: "global", query: "zzz", editing: false } }, { width: 80, height: 12 });
+	assert.ok(searched.includes('Queue: no ticket matches "zzz" · esc clears the search'), searched.join("\n"));
+});
+
+test("dashboard: a ready ticket with no Verify is marked before it is run, in the row and in its details", () => {
+	const bare = { ...ticket("f", "01", "A very long title that the narrow terminal clips"), verify: [] };
+	const tickets = [bare, ticket("f", "02", "Gated"), { ...ticket("f", "03", "Shipped", "resolved"), verify: [] }];
+	const state = { ...base, tickets, frontier: [bare, tickets[1]], tab: "queue" };
+	const lines = renderDashboard(state, { width: 40, height: 12 });
+	const row = lines.find((line) => line.includes("● next #1"));
+	assert.match(row, /● next #1 {2}01 \(no Verify\) A very/); // before the title: the clip takes the title, not the mark
+	assert.match(lines.find((line) => line.includes("● next #2")), /02 Gated$/);
+	assert.match(lines.find((line) => line.includes("✔ done")), /03 Shipped$/); // resolved: nothing is left to check
+
+	const colored = renderDashboard(state, { width: 80, height: 12, color: true }).join("\n");
+	assert.match(colored, /01 \x1b\[33m\(no Verify\)\x1b\[39m A very long/);
+	assert.match(renderDashboard(state).join("\n"), /01 \(no Verify\) A very long/); // --once says it too
+
+	// The details say what it costs and how to add a gate, each line whole at 80 columns.
+	const details = renderDashboard({ ...state, details: "f/01" }, { width: 80, height: 16 });
+	const at = details.indexOf("Verify: none · a human must check the result: the shift ends needs-info");
+	assert.ok(at > 0, details.join("\n"));
+	assert.equal(details[at + 1], "  add a **Verify:** `<command>` line to the ticket to let the runner resolve it");
+	assert.match(renderDashboard({ ...state, details: "f/02" }, { width: 80, height: 16 }).join("\n"), /^Verify: npm test$/m);
+	assert.match(renderDashboard({ ...state, tab: "resolved", details: "f/03" }, { width: 80, height: 16 }).join("\n"), /^Verify: -$/m);
+});
+
+test("dashboard: d's plan covers the tab — wrapped to the width, scrolled with ↑↓, with its own keys", () => {
+	const tickets = [ticket("f", "01", "First")];
+	const plan = [
+		"docs/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-  Documentation",
+		"pay/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-  verify=manual  Refunds",
+		"verify=manual (pay/01): no Verify commands, so the shift ends needs-info for a human to check; add a **Verify:** `<command>` line to the ticket to let it resolve by itself",
+	];
+	const state = { ...base, tickets, frontier: tickets, tab: "queue", dryRun: { lines: plan, open: true, at: 0 } };
+	const lines = renderDashboard(state, { width: 80, height: 14 });
+	assert.deepEqual(lines.slice(2), [
+		"Dry-run plan · the whole queue · nothing is started",
+		"docs/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-",
+		"    Documentation", // a route breaks between its fields, never inside one
+		"pay/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-",
+		"    verify=manual  Refunds",
+		"verify=manual (pay/01): no Verify commands, so the shift ends needs-info for a",
+		"human to check; add a **Verify:** `<command>` line to the ticket to let it",
+		"resolve by itself",
+		"↑↓ scroll · f next filter (plans again) · esc back to the list",
+		"r run the queue (1 ready) · d dry-run · f filter · g dark-factory · q quits",
+	]);
+	assert.doesNotMatch(lines.join("\n"), /▾ f /); // the list is under the plan
+	assert.deepEqual(dashboardLayout(state, { width: 80, height: 14 }).rows, []); // and so is not a click target
+
+	// A window too short for it counts what is below; scrolled, the head counts what is above.
+	const short = renderDashboard(state, { width: 80, height: 9 });
+	assert.deepEqual(short.slice(2, 7), [
+		"Dry-run plan · the whole queue · nothing is started",
+		"docs/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-",
+		"    Documentation",
+		"pay/01  type=code  tier=-  model=fake/m1  thinking=medium  budget=-",
+		"  ↓ 4 more lines",
+	]);
+	const scrolled = renderDashboard({ ...state, dryRun: { ...state.dryRun, at: 2 } }, { width: 80, height: 14 });
+	assert.equal(scrolled[2], "Dry-run plan · the whole queue · nothing is started · ↑ 2 above");
+	assert.match(scrolled[3], /^verify=manual \(pay\/01\)/);
+
+	// Still planning, and under a filter.
+	const pending = renderDashboard({ ...state, featureFilter: "f", dryRun: { pending: true, open: true, at: 0 } }, { width: 80, height: 14 });
+	assert.deepEqual(pending.slice(2, 4), ["Dry-run plan · feature f · nothing is started", "  planning…"]);
+
+	// Closed, the plan is off the screen and the list is back; a ticket's details keep its route.
+	const closed = renderDashboard({ ...state, dryRun: { lines: ["f/01  type=code  model=fake/m1"], open: false, at: 0 } }, { width: 80, height: 14 });
+	assert.match(closed.join("\n"), /▾ f 0\/1 done/);
+	assert.doesNotMatch(closed.join("\n"), /Dry-run plan/);
+	assert.match(renderDashboard({ ...state, details: "f/01", dryRun: { lines: ["f/01  type=code  model=fake/m1"], open: false, at: 0 } }, { width: 80, height: 14 }).join("\n"), /Route: f\/01 {2}type=code/);
 });
 
 test("dashboard: a feature filter scopes the frontier and the ticket tables", () => {
@@ -350,7 +560,23 @@ test("dashboard: a paused feature's row shows ⏸ and its tickets read ⏸ pause
 
 	// The Queue tab's footer key hints include p pause.
 	const sized = renderDashboard({ ...state, tab: "queue", cursor: { queue: 0 } }, { width: 120, height: 24 }).join("\n");
-	assert.match(sized, /↑↓ move · ←→ fold · enter open · n run this · p pause · a annotate · esc back/);
+	assert.match(sized, /↑↓ move · ←→ fold · enter open · n run ticket · p pause · a annotate · esc back/);
+});
+
+test("dashboard: on the Queue n names the ticket it would start, when the cursor is on one it can start", () => {
+	const tickets = [ticket("pay", "01", "Refunds"), { ...ticket("pay", "02", "Cancel"), blockedBy: ["01"] }];
+	const state = { ...base, tickets, frontier: [tickets[0]], tab: "queue" };
+	const keys = (extra, size = { width: 80, height: 12 }) => renderDashboard({ ...state, ...extra }, size).at(-2);
+	assert.equal(keys({ cursor: { queue: 1 } }), "↑↓ move · ←→ fold · enter open · n run pay/01 · p pause · a annotate · esc back");
+	assert.equal(keys({ cursor: { queue: 0 } }), "↑↓ move · ←→ fold · enter open · n run ticket · p pause · a annotate · esc back"); // the feature row
+	assert.equal(keys({ cursor: { queue: 2 } }), "↑↓ move · ←→ fold · enter open · n run ticket · p pause · a annotate · esc back"); // blocked
+	assert.match(keys({ cursor: { queue: 0 }, details: "pay/01" }), /n run pay\/01/); // the ticket on screen
+	// n would be refused: the line does not promise a start.
+	assert.match(keys({ cursor: { queue: 1 }, stopFile: true }), /n run ticket/);
+	assert.match(keys({ cursor: { queue: 1 }, run: { pid: 7, live: true, workers: [] } }), /n run ticket/);
+	// A name the width has no room for falls back to the plain words, so the line keeps its end.
+	const long = [ticket("a-feature-with-a-long-name", "01", "One")];
+	assert.match(renderDashboard({ ...base, tickets: long, frontier: long, tab: "queue", cursor: { queue: 1 } }, { width: 80, height: 12 }).at(-2), /n run ticket · p pause · a annotate · esc back$/);
 });
 
 test("renderDashboard: at a narrow width the status column stays whole, the title is what gets clipped", () => {
@@ -625,11 +851,12 @@ test("dashboardLayout: each list row's y and each tab label's span match the ren
 	const layout = dashboardLayout(state, { width: 80, height: 12 });
 	assert.deepEqual(renderDashboard(state, { width: 80, height: 12 }), layout.lines); // renderDashboard keeps its return type
 
-	// The body is a window of 8 rows under the header line and a blank, scrolled to the cursor.
-	assert.equal(layout.rows.length, 8);
+	// The body is the Queue's head line and a window of 7 rows, under the header line and a blank, scrolled to the cursor.
+	assert.equal(layout.rows.length, 7);
 	assert.ok(layout.rows[0].index > 0, "the list is scrolled");
+	assert.match(layout.lines[2], /^Queue: 0\/40 done · 40 next$/);
 	for (const [i, { y, index }] of layout.rows.entries()) {
-		assert.equal(y, 2 + i); // header line, blank, then the body — one row per line
+		assert.equal(y, 3 + i); // header line, blank, the head line, then the rows — one row per line
 		const row = rows[index];
 		const line = stripSgr(layout.lines[y]);
 		if (row.kind === "ticket") assert.ok(line.slice(4).startsWith(row.label), `y ${y} → row ${index}: ${line}`); // the status column, then the number and title
@@ -656,14 +883,14 @@ test("dashboardLayout: each list row's y and each tab label's span match the ren
 		}
 	}
 
-	// A narrower frame clips the labels like the lines: a label past the width is not a hit.
-	const narrow = dashboardLayout(state, { width: 60, height: 12 });
+	// A frame too narrow for even the numbers clips the labels like the lines: a label past the width is not a hit.
+	const narrow = dashboardLayout(state, { width: 24, height: 12 });
 	const narrowHeader = stripSgr(narrow.lines[0]);
 	assert.ok(narrow.tabs.length > 0 && narrow.tabs.length < TABS.length);
 	for (const span of narrow.tabs) {
-		assert.ok(span.x0 < 60 && span.x1 <= 60, `${span.tab}: ${span.x0}–${span.x1}`);
+		assert.ok(span.x0 < 24 && span.x1 <= 24, `${span.tab}: ${span.x0}–${span.x1}`);
 		const visible = narrowHeader.slice(span.x0, span.x1).replace(/…$/, ""); // a clipped label ends with fit's ellipsis
-		const label = span.tab === "queue" ? `[${labelOf(span.tab)}]` : labelOf(span.tab);
+		const label = span.tab === "queue" ? `[${labelOf(span.tab)}]` : String(TABS.indexOf(span.tab) + 1); // only the open tab keeps its word
 		assert.ok(label.startsWith(visible), `${span.tab}: ${visible}`);
 	}
 
@@ -1040,7 +1267,7 @@ test("shiftwork tui --once prints one frame and exits", async () => {
 	assert.match(stdout, /Runner: working f\/01 · First \(pid \d+\)/);
 	assert.match(stdout, /f\/01 First · fake\/m1 · shift 1 · attempt 1/);
 	assert.match(stdout, /120 tokens · \$0\.25 · 1 turns · ctx 12%/);
-	assert.match(stdout, /▶ working fake\/m1  01 First/);
+	assert.match(stdout, /▶ working fake\/m1  01 \(no Verify\) First/); // the ticket file has no Verify line: marked
 	assert.match(stdout, /▾ shipped 1\/1 done/); // the plain frame keeps resolved features
 	assert.match(stdout, /✔ done +01 Old/); // the plain frame's column pads across every feature's labels
 	assert.match(stdout, /Log: logs\/f\/01\/attempt-1\.jsonl/);
@@ -1353,7 +1580,7 @@ test("interactive: a click event delivered to the layout root's handleMouse chan
 		await waitFor(() => header().includes("[1 Queue]"));
 
 		// A click on a list row moves the cursor there; a second click on it opens the details.
-		const rowY = text.text.split("\n").findIndex((line) => /02 Second/.test(stripSgr(line)));
+		const rowY = text.text.split("\n").findIndex((line) => /02 \(no Verify\) Second/.test(stripSgr(line)));
 		assert.ok(rowY > 0, text.text);
 		ui.layoutRoot.handleMouse({ type: "click", button: "left", x: 10, y: rowY });
 		await waitFor(() => stripSgr(text.text.split("\n")[rowY]).startsWith(">")); // the cursor row
